@@ -30,3 +30,8 @@ You are building **Sweep**, a Windows command-line file organiser written in Pyt
 * Never run `git add .` or `git push`.
 * Never commit directly to `main` without explicit user approval.
 * After all tests pass, run `git status` and `git diff --stat`, then present the exact list of changed files and a suggested `git add <files>` + `git commit` command for the user to run.
+
+## Documentation Rules
+* Automatically update `README.md` whenever a change adds, removes, or modifies CLI flags, interactive menu options, `rules.json` structure, or safety exclusions.
+* Do NOT edit `README.md` for internal refactors, test-only changes, or minor bug fixes that do not alter user-facing behaviour.
+* Keep `README.md` concise, strictly British English, and free of em dashes or personal data.
