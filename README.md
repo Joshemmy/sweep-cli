@@ -44,6 +44,10 @@ sweep --apply
 sweep --kebab --target "%USERPROFILE%\Downloads"
 sweep --kebab --apply
 
+# Preview or apply in-place kebab-case renaming without moving into category folders
+sweep --rename-only --target "%USERPROFILE%\Downloads" --target "%USERPROFILE%\Desktop"
+sweep --rename-only --rename-folders --target "%USERPROFILE%\Projects" --apply
+
 # Target specific folders (repeatable) and optionally override rules or log paths
 sweep --target "%USERPROFILE%\Downloads" --target "%USERPROFILE%\Desktop" --rules rules.json --log-dir "%USERPROFILE%\.sweep\logs" --apply
 
@@ -54,13 +58,14 @@ sweep undo --run 20260101T120000Z_ab12cd34
 
 ### Interactive Mode
 
-Running `sweep` (or `python sweep.py`) with no arguments in an interactive terminal runs an immediate read-only scan and displays a compact dashboard (target folders, scan summary, top extensions, any smart file groups spotted, and the active naming mode, which defaults to `Original names (kebab-case: OFF)`), followed by a 5-option menu:
+Running `sweep` (or `python sweep.py`) with no arguments in an interactive terminal runs an immediate read-only scan and displays a compact dashboard (target folders, scan summary, top extensions, any smart file groups spotted, and the active naming mode, which defaults to `Original names (kebab-case: OFF)`), followed by a 6-option menu:
 
 1. Guided sort (review groups, preview plan, then apply)
 2. Switch folder (`Downloads`, `Desktop`, `Documents`, all defaults, or a custom path)
 3. Toggle kebab-case naming (currently OFF/ON; opt-in, defaults to OFF)
 4. Undo a previous run
-5. Exit
+5. Batch rename files or folders (kebab-case) (pick one or more folders, choose files only, subfolders only, or both, preview plan, then confirm)
+6. Exit
 
 Redirected or piped output (`sweep > plan.txt`) automatically bypasses interactive mode and prints the read-only dry-run table.
 
@@ -68,8 +73,10 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 
 | Command / Flag | Description | Default |
 |---|---|---|
-| `--apply` | Execute planned moves | Dry-run only |
-| `--kebab` | Normalise destination filenames to lowercase kebab-case | Off (preserve original names) |
+| `--apply` | Execute planned moves or renames | Dry-run only |
+| `--kebab` | Normalise destination filenames to lowercase kebab-case when sorting | Off (preserve original names) |
+| `--rename-only` | Rename eligible loose files in place to lowercase kebab-case without moving into category folders | Off (sort into folders) |
+| `--rename-folders` | Opt-in: rename safe top-level subfolders inside target folders to lowercase kebab-case | Off (never rename folders) |
 | `--target <path>` | Target folder to scan (repeatable) | `Downloads`, `Desktop`, `Documents` |
 | `--rules <path>` | Path to `rules.json` | `rules.json` alongside `sweep.py` |
 | `--log-dir <path>` | Directory for write-ahead undo logs | `%USERPROFILE%\.sweep\logs` |
@@ -86,16 +93,16 @@ Sweep evaluates eligible loose files in three ordered stages:
 
 ## Built-in Safety Guards
 
-* **Top-level loose files only:** Never recurses into subdirectories and never moves folders or symbolic links.
+* **Top-level loose files by default:** Scans only the top level of target folders. Folder renaming is strictly opt-in (`--rename-folders` or interactive option `5`) and never recurses into nested subfolders or follows symbolic links.
 * **Protected system paths:** Blocks `C:\Windows`, `Program Files`, `Program Files (x86)`, and `AppData` (subdirectories under `%TEMP%` are permitted only when explicitly targeted for sandboxing).
 * **Excluded file types:** Always skips `.lnk`, `.url`, `.ini`, `.rdp`, `.key`, and `.pem` files.
 * **Partial downloads:** Skips `.crdownload`, `.part`, `.tmp`, and `.opdownload` files.
 * **Temporary Office files:** Skips lock/temp files whose names begin with `~$`.
 * **24-hour safety buffer:** Skips files modified within the last 24 hours.
-* **Locked files:** Checks sharing access via `CreateFileW` and skips files open in another process.
+* **Locked files and folders:** Checks sharing access via `CreateFileW` and skips locked items (as well as folders that raise `PermissionError` during rename) without crashing.
 * **OneDrive cloud placeholders:** Checks `FILE_ATTRIBUTE_OFFLINE` and `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` via `GetFileAttributesW` before opening handles, avoiding unwanted cloud hydration.
-* **Project-safe mode:** Skips loose files in any target folder that directly contains `.git`, `pyproject.toml`, `package.json`, `.blend`, `.aep`, or `.prproj`.
-* **Safe folder names:** Rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), illegal NTFS characters, and leading or trailing dots/spaces, while tracking destination collisions case-insensitively.
+* **Project-safe mode and folder guards:** Skips loose files in any target folder that directly contains `.git`, `pyproject.toml`, `package.json`, `.blend`, `.aep`, or `.prproj`. In `--rename-folders` mode, also skips hidden/dot folders (starting with `.`) and subfolders containing `.git`, `package.json`, `pyproject.toml`, `requirements.txt`, `.venv`, or `venv`.
+* **Safe folder names and collision numbering:** Rejects Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`), illegal NTFS characters, and leading or trailing dots/spaces. Keeps original names untouched if kebab-case normalisation yields an empty string or reserved name, and resolves collisions using Windows-style numbering (`(1)`, `(2)`).
 
 ## Customising `rules.json`
 

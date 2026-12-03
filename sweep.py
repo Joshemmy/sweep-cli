@@ -31,6 +31,9 @@ EXCLUDED_EXTENSIONS = SHORTCUT_EXTENSIONS | frozenset({".rdp", ".key", ".pem"})
 PARTIAL_EXTENSIONS = frozenset({".crdownload", ".part", ".tmp", ".opdownload"})
 PROJECT_MARKER_FILES = frozenset({"pyproject.toml", "package.json"})
 PROJECT_MARKER_EXTS = frozenset({".blend", ".aep", ".prproj"})
+FOLDER_PROJECT_MARKERS = frozenset({
+    ".git", "package.json", "pyproject.toml", "requirements.txt", ".venv", "venv",
+})
 MIN_AGE_SECONDS = 24 * 60 * 60
 
 FILE_ATTRIBUTE_OFFLINE = 0x00001000
@@ -41,6 +44,7 @@ INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 GENERIC_READ = 0x80000000
 OPEN_EXISTING = 3
 FILE_ATTRIBUTE_NORMAL = 0x00000080
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 LOCK_ERROR_CODES = frozenset({5, 32, 33})
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -133,15 +137,25 @@ def is_cloud_placeholder(path: Path) -> bool:
     return attrs != INVALID_FILE_ATTRIBUTES and bool(attrs & CLOUD_PLACEHOLDER_MASK)
 
 
-def is_file_locked(path: Path) -> bool:
-    """Return True if another process holds an open or conflicting handle."""
+def _is_path_locked(path: Path, flags: int) -> bool:
+    """Return True if another process holds a conflicting handle on path."""
     handle = _kernel32.CreateFileW(
-        str(path), GENERIC_READ, 0, None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None
+        str(path), GENERIC_READ, 0, None, OPEN_EXISTING, flags, None
     )
     if handle == INVALID_HANDLE_VALUE:
         return ctypes.get_last_error() in LOCK_ERROR_CODES
     _kernel32.CloseHandle(handle)
     return False
+
+
+def is_file_locked(path: Path) -> bool:
+    """Return True if another process holds an open or conflicting handle on a file."""
+    return _is_path_locked(path, FILE_ATTRIBUTE_NORMAL)
+
+
+def is_folder_locked(path: Path) -> bool:
+    """Return True if another process holds an open handle or working directory in path."""
+    return _is_path_locked(path, FILE_FLAG_BACKUP_SEMANTICS)
 
 
 def detect_project_marker(target: Path) -> str | None:
@@ -158,6 +172,21 @@ def detect_project_marker(target: Path) -> str | None:
             if lower in PROJECT_MARKER_FILES or Path(lower).suffix in PROJECT_MARKER_EXTS:
                 return entry.name
     return None
+
+
+def detect_folder_project_marker(folder: Path) -> tuple[str | None, str | None]:
+    """Inspect folder for project markers; return (marker_name, error_reason)."""
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
+    except OSError as exc:
+        return None, f"Unable to inspect folder: {exc}"
+    for entry in entries:
+        lower = entry.name.lower()
+        if lower in FOLDER_PROJECT_MARKERS:
+            return entry.name, None
+        if entry.is_file(follow_symlinks=False) and Path(lower).suffix in PROJECT_MARKER_EXTS:
+            return entry.name, None
+    return None, None
 
 
 @dataclass(frozen=True)
@@ -227,11 +256,17 @@ def match_rule(path: Path, rules: RuleSet | list[tuple[str, list[str]]]) -> tupl
     return None, "-"
 
 
-def resolve_collision(dest: Path, reserved: set[str]) -> Path:
+def resolve_collision(
+    dest: Path, reserved: set[str], same_source: Path | None = None
+) -> Path:
     """Return a non-colliding destination path using Windows-style numbering."""
+    source_key = _collision_key(same_source) if same_source is not None else None
     candidate = dest
     counter = 1
-    while candidate.exists() or _collision_key(candidate) in reserved:
+    while (
+        _collision_key(candidate) in reserved
+        or (candidate.exists() and _collision_key(candidate) != source_key)
+    ):
         candidate = dest.with_name(f"{dest.stem} ({counter}){dest.suffix}")
         counter += 1
     reserved.add(_collision_key(candidate))
@@ -253,20 +288,13 @@ def _skip_record(src: Path, reason: str) -> dict:
     }
 
 
-def _evaluate_entry(
+def _check_file_safety(
     entry: os.DirEntry[str],
-    target: Path,
-    rules: RuleSet | list[tuple[str, list[str]]],
     now_ts: float,
-    reserved: set[str],
     project_marker: str | None,
     allow_temp_subdir: bool,
-    canonical_folders: dict[tuple[str, str], str] | None = None,
-    kebab_case: bool = False,
 ) -> dict | None:
-    """Evaluate one top-level entry and return a plan record, or None for folders."""
-    if entry.is_dir(follow_symlinks=False):
-        return None
+    """Return a skip record if a file fails mandatory safety checks, else None."""
     src = Path(entry.path)
     if entry.is_symlink():
         return _skip_record(src, "Symbolic link")
@@ -295,7 +323,28 @@ def _evaluate_entry(
         return _skip_record(src, "Modified within last 24 hours")
     if is_file_locked(src):
         return _skip_record(src, "File locked by another process")
+    return None
 
+
+def _evaluate_entry(
+    entry: os.DirEntry[str],
+    target: Path,
+    rules: RuleSet | list[tuple[str, list[str]]],
+    now_ts: float,
+    reserved: set[str],
+    project_marker: str | None,
+    allow_temp_subdir: bool,
+    canonical_folders: dict[tuple[str, str], str] | None = None,
+    kebab_case: bool = False,
+) -> dict | None:
+    """Evaluate one top-level entry and return a plan record, or None for folders."""
+    if entry.is_dir(follow_symlinks=False):
+        return None
+    skip_rec = _check_file_safety(entry, now_ts, project_marker, allow_temp_subdir)
+    if skip_rec is not None:
+        return skip_rec
+
+    src = Path(entry.path)
     category, rule_label = match_rule(src, rules)
     if category is None:
         return _skip_record(src, "No matching rule")
@@ -308,7 +357,113 @@ def _evaluate_entry(
     planned_dest = resolve_collision(target / category / dest_name, reserved)
     return {
         "source": str(src), "destination": str(planned_dest),
-        "category": category, "rule": rule_label, "status": "planned", "reason": "",
+        "category": category, "rule": rule_label, "status": "planned",
+        "reason": "", "entry_type": "file",
+    }
+
+
+def _evaluate_rename_file(
+    entry: os.DirEntry[str],
+    target: Path,
+    now_ts: float,
+    reserved: set[str],
+    project_marker: str | None,
+    allow_temp_subdir: bool,
+) -> dict:
+    """Evaluate one top-level file for in-place kebab-case renaming."""
+    skip_rec = _check_file_safety(entry, now_ts, project_marker, allow_temp_subdir)
+    if skip_rec is not None:
+        skip_rec["entry_type"] = "file"
+        return skip_rec
+
+    src = Path(entry.path)
+    stem = normalise_kebab_stem(src.stem)
+    if not stem:
+        rec = _skip_record(src, "Original name preserved (empty or reserved after normalisation)")
+        rec["entry_type"] = "file"
+        return rec
+
+    dest_name = f"{stem}{src.suffix.lower()}"
+    if dest_name == src.name:
+        rec = _skip_record(src, "Already in kebab-case")
+        rec["entry_type"] = "file"
+        return rec
+
+    planned_dest = resolve_collision(target / dest_name, reserved, same_source=src)
+    return {
+        "source": str(src), "destination": str(planned_dest),
+        "category": "File renames", "rule": "Rename: File",
+        "status": "planned", "reason": "", "entry_type": "file",
+    }
+
+
+def _evaluate_rename_folder(
+    entry: os.DirEntry[str],
+    target: Path,
+    reserved: set[str],
+    project_marker: str | None,
+    allow_temp_subdir: bool,
+) -> dict:
+    """Evaluate one top-level subfolder for in-place kebab-case renaming."""
+    src = Path(entry.path)
+    if entry.is_symlink():
+        rec = _skip_record(src, "Symbolic link")
+        rec["entry_type"] = "folder"
+        return rec
+    if is_system_path(src, allow_temp_subdir=allow_temp_subdir):
+        rec = _skip_record(src, "Protected system path")
+        rec["entry_type"] = "folder"
+        return rec
+    if src.name.startswith("."):
+        rec = _skip_record(src, "Hidden or dot folder")
+        rec["entry_type"] = "folder"
+        return rec
+    if src.name.startswith("~$"):
+        rec = _skip_record(src, "Temporary folder (~$)")
+        rec["entry_type"] = "folder"
+        return rec
+    if project_marker is not None:
+        rec = _skip_record(src, f"Project-safe mode: marker '{project_marker}' present")
+        rec["entry_type"] = "folder"
+        return rec
+    if src.name.lower() in {".git", ".venv", "venv"}:
+        rec = _skip_record(src, f"Protected project folder ({src.name})")
+        rec["entry_type"] = "folder"
+        return rec
+    if is_cloud_placeholder(src):
+        rec = _skip_record(src, "OneDrive cloud-only placeholder")
+        rec["entry_type"] = "folder"
+        return rec
+
+    folder_marker, inspect_err = detect_folder_project_marker(src)
+    if inspect_err is not None:
+        rec = _skip_record(src, inspect_err)
+        rec["entry_type"] = "folder"
+        return rec
+    if folder_marker is not None:
+        rec = _skip_record(src, f"Project folder: marker '{folder_marker}' present")
+        rec["entry_type"] = "folder"
+        return rec
+    if is_folder_locked(src):
+        rec = _skip_record(src, "Folder locked by another process")
+        rec["entry_type"] = "folder"
+        return rec
+
+    kebab_name = normalise_kebab_stem(src.name)
+    if not kebab_name:
+        rec = _skip_record(src, "Original name preserved (empty or reserved after normalisation)")
+        rec["entry_type"] = "folder"
+        return rec
+    if kebab_name == src.name:
+        rec = _skip_record(src, "Already in kebab-case")
+        rec["entry_type"] = "folder"
+        return rec
+
+    planned_dest = resolve_collision(target / kebab_name, reserved, same_source=src)
+    return {
+        "source": str(src), "destination": str(planned_dest),
+        "category": "Folder renames", "rule": "Rename: Folder",
+        "status": "planned", "reason": "", "entry_type": "folder",
     }
 
 
@@ -351,12 +506,74 @@ def build_plan(
     return items, notices
 
 
-def format_plan_report(items: list[dict], notices: list[str], dry_run: bool) -> str:
+def build_rename_plan(
+    targets: list[Path],
+    rename_files: bool = True,
+    rename_folders: bool = False,
+    now_ts: float | None = None,
+    allow_temp_sandbox: bool = False,
+) -> tuple[list[dict], list[str]]:
+    """Scan targets for in-place kebab-case renaming of files and/or subfolders."""
+    current_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    reserved: set[str] = set()
+    seen_targets: set[str] = set()
+    items: list[dict] = []
+    notices: list[str] = []
+
+    for raw_target in targets:
+        target = raw_target.resolve(strict=False)
+        target_key = _collision_key(target)
+        if target_key in seen_targets:
+            continue
+        seen_targets.add(target_key)
+
+        if not target.exists() or not target.is_dir():
+            notices.append(f"Target folder not found, skipped: {target}")
+            continue
+        if is_system_path(target, allow_temp_subdir=allow_temp_sandbox):
+            notices.append(f"Protected system target skipped: {target}")
+            continue
+
+        marker = detect_project_marker(target)
+        try:
+            entries = sorted(os.scandir(target), key=lambda e: e.name.lower())
+        except OSError as exc:
+            notices.append(f"Unable to read folder {target}: {exc}")
+            continue
+
+        for entry in entries:
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if is_dir and rename_folders:
+                items.append(
+                    _evaluate_rename_folder(entry, target, reserved, marker, allow_temp_sandbox)
+                )
+            elif not is_dir and rename_files:
+                items.append(
+                    _evaluate_rename_file(entry, target, current_ts, reserved, marker, allow_temp_sandbox)
+                )
+
+    # Order deeper paths and files before shallower folders so forward apply and reverse undo stay valid.
+    items.sort(
+        key=lambda item: (
+            -len(Path(item["source"]).parts),
+            0 if item.get("entry_type") != "folder" else 1,
+            _collision_key(Path(item["source"])),
+        )
+    )
+    return items, notices
+
+
+def format_plan_report(
+    items: list[dict],
+    notices: list[str],
+    dry_run: bool,
+    empty_message: str = "No loose top-level files found.",
+) -> str:
     """Format the planned moves table and per-category summary."""
     lines = ["DRY-RUN PREVIEW (no disk changes made)" if dry_run else "SWEEP EXECUTION PLAN"]
     lines.extend(f"Notice: {n}" for n in notices)
     if not items:
-        lines.append("No loose top-level files found.")
+        lines.append(empty_message)
         return "\n".join(lines)
 
     headers = ("Source", "Destination", "Rule", "Status")
@@ -387,7 +604,7 @@ def format_plan_report(items: list[dict], notices: list[str], dry_run: bool) -> 
 def apply_plan(
     items: list[dict], targets: list[Path], rules_path: Path, log_dir: Path
 ) -> tuple[str | None, dict[str, int]]:
-    """Execute planned moves using write-ahead logging to log_dir."""
+    """Execute planned moves or renames using write-ahead logging to log_dir."""
     planned = [item for item in items if item["status"] == "planned"]
     pre_skipped = sum(1 for item in items if item["status"] == "skipped")
     summary = {"committed": 0, "skipped": pre_skipped, "failed": 0}
@@ -399,7 +616,8 @@ def apply_plan(
     entries = [
         {
             "index": idx, "source": item["source"], "destination": item["destination"],
-            "rule": item["rule"], "status": "pending", "reason": "", "updated_at": utc_now_iso(),
+            "rule": item["rule"], "entry_type": item.get("entry_type", "file"),
+            "status": "pending", "reason": "", "updated_at": utc_now_iso(),
         }
         for idx, item in enumerate(planned)
     ]
@@ -412,25 +630,41 @@ def apply_plan(
 
     for entry in entries:
         src, dest = Path(entry["source"]), Path(entry["destination"])
+        is_folder = entry.get("entry_type") == "folder" or src.is_dir()
         if not src.exists():
-            entry.update(status="skipped", reason="Source file disappeared before move", updated_at=utc_now_iso())
+            label = "Folder" if is_folder else "File"
+            entry.update(status="skipped", reason=f"Source {label.lower()} disappeared before move", updated_at=utc_now_iso())
             summary["skipped"] += 1
             write_json_atomic(log_path, log_payload)
             continue
-        if is_file_locked(src):
-            entry.update(status="skipped", reason="File became locked before move", updated_at=utc_now_iso())
+        locked = is_folder_locked(src) if is_folder else is_file_locked(src)
+        if locked:
+            label = "Folder" if is_folder else "File"
+            entry.update(status="skipped", reason=f"{label} became locked before move", updated_at=utc_now_iso())
             summary["skipped"] += 1
             write_json_atomic(log_path, log_payload)
             continue
-        if dest.exists():
-            dest = resolve_collision(dest, set())
+        if dest.exists() and _collision_key(dest) != _collision_key(src):
+            dest = resolve_collision(dest, set(), same_source=src)
             entry.update(destination=str(dest), updated_at=utc_now_iso())
             write_json_atomic(log_path, log_payload)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
+            if is_folder:
+                os.rename(str(src), str(dest))
+            else:
+                shutil.move(str(src), str(dest))
             entry["status"] = "committed"
             summary["committed"] += 1
+        except PermissionError as exc:
+            if is_folder:
+                entry["status"] = "skipped"
+                entry["reason"] = f"Folder locked or permission denied: {exc}"
+                summary["skipped"] += 1
+            else:
+                entry["status"] = "failed"
+                entry["reason"] = str(exc)
+                summary["failed"] += 1
         except OSError as exc:
             entry["status"] = "failed"
             entry["reason"] = str(exc)
@@ -470,12 +704,23 @@ def undo_run(log_dir: Path, run_id: str | None = None) -> tuple[str, dict[str, i
             summary["skipped"] += 1
             continue
         src, dest = Path(entry["source"]), Path(entry["destination"])
+        is_folder = entry.get("entry_type") == "folder" or dest.is_dir()
         if dest.exists():
-            restore_target = resolve_collision(src, set()) if src.exists() else src
-            note = f"Original path occupied; restored as {restore_target.name}" if src.exists() else ""
+            if _collision_key(src) == _collision_key(dest):
+                restore_target = src
+                note = ""
+            elif src.exists():
+                restore_target = resolve_collision(src, set(), same_source=dest)
+                note = f"Original path occupied; restored as {restore_target.name}"
+            else:
+                restore_target = src
+                note = ""
             try:
                 restore_target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dest), str(restore_target))
+                if is_folder:
+                    os.rename(str(dest), str(restore_target))
+                else:
+                    shutil.move(str(dest), str(restore_target))
                 entry.update(status="undone", reason=note)
                 summary["restored"] += 1
             except OSError as exc:
@@ -526,7 +771,7 @@ def _print_interactive_header(
     cluster_count: int = 0,
     kebab_case: bool = False,
 ) -> None:
-    """Display the auto-scan dashboard and 5-option interactive menu."""
+    """Display the auto-scan dashboard and 6-option interactive menu."""
     ext_counts, planned, skipped = _summarise_loose_files(items)
     total_files = planned + skipped
     print("\n=== Sweep v3 Interactive Mode ===")
@@ -555,7 +800,8 @@ def _print_interactive_header(
     print("  2. Switch folder")
     print(f"  3. Toggle kebab-case naming (currently {kebab_state})")
     print("  4. Undo a previous run")
-    print("  5. Exit")
+    print("  5. Batch rename files or folders (kebab-case)")
+    print("  6. Exit")
 
 
 def _interactive_undo(log_dir: Path) -> None:
@@ -788,6 +1034,153 @@ def _interactive_guided_sort(
     print(f"Undo log saved to: {log_dir / f'{run_id}.json'}")
 
 
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    """Return paths deduplicated case-insensitively while preserving order."""
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in paths:
+        key = _collision_key(path.resolve(strict=False))
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def _interactive_pick_batch_targets(
+    current_targets: list[Path], current_allow_temp: bool
+) -> tuple[list[Path], bool] | None:
+    """Prompt the user to pick one or more folders for batch renaming."""
+    profile = user_profile_dir()
+    current_label = ", ".join(str(p.resolve(strict=False)) for p in current_targets)
+    print("\nBatch rename (kebab-case, in-place)")
+    print("Select folder(s) to scan:")
+    print(f"  1. Current target folder(s): {current_label}")
+    print("  2. Downloads")
+    print("  3. Desktop")
+    print("  4. Documents")
+    print("  5. All defaults (Downloads, Desktop, Documents)")
+    print("  6. Custom folder path(s) (comma-separated)")
+    print("  0. Cancel")
+    try:
+        raw_choice = input("Select option(s) (e.g. 1, 2,3, or 6): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nBatch rename cancelled.")
+        return None
+    if raw_choice in {"", "0"}:
+        print("Batch rename cancelled.")
+        return None
+
+    tokens = [part.strip() for part in raw_choice.split(",") if part.strip()]
+    if tokens == ["6"]:
+        try:
+            raw_paths = input("Enter folder path(s) (comma-separated): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nBatch rename cancelled.")
+            return None
+        parts = [p.strip().strip('"') for p in raw_paths.split(",") if p.strip().strip('"')]
+        if not parts:
+            print("No paths entered.")
+            return None
+        chosen: list[Path] = []
+        for raw_path in parts:
+            candidate = Path(raw_path).resolve(strict=False)
+            if not candidate.exists() or not candidate.is_dir():
+                print(f"Folder not found: {candidate}")
+                return None
+            if is_system_path(candidate, allow_temp_subdir=True):
+                print(f"Protected system folder cannot be targeted: {candidate}")
+                return None
+            chosen.append(candidate)
+        return _dedupe_paths(chosen), True
+
+    preset_map = {
+        "1": current_targets,
+        "2": [profile / "Downloads"],
+        "3": [profile / "Desktop"],
+        "4": [profile / "Documents"],
+        "5": default_targets(),
+    }
+    selected: list[Path] = []
+    selected_allow_temp = False
+    for tok in tokens:
+        if tok not in preset_map:
+            print(f"Invalid selection: {tok}")
+            return None
+        if tok == "1" and current_allow_temp:
+            selected_allow_temp = True
+        selected.extend(preset_map[tok])
+    return _dedupe_paths(selected), selected_allow_temp
+
+
+def _interactive_batch_rename(
+    current_targets: list[Path],
+    current_allow_temp: bool,
+    rules_path: Path,
+    log_dir: Path,
+) -> None:
+    """Run the interactive batch rename flow: pick folders -> scope -> preview -> confirm."""
+    picked = _interactive_pick_batch_targets(current_targets, current_allow_temp)
+    if picked is None:
+        return
+    selected_targets, batch_allow_temp = picked
+
+    print("\nSelect items to rename to kebab-case:")
+    print("  a. Files only (top-level loose files, in place)")
+    print("  b. Subfolders in root folder only (top-level subfolders)")
+    print("  c. Both files and subfolders")
+    print("  0. Cancel")
+    try:
+        scope = input("Choose scope (a/b/c, or 0 to cancel): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nBatch rename cancelled.")
+        return
+    if scope in {"", "0"}:
+        print("Batch rename cancelled.")
+        return
+    scope_map = {
+        "a": (True, False),
+        "b": (False, True),
+        "c": (True, True),
+    }
+    if scope not in scope_map:
+        print("Invalid selection.")
+        return
+    rename_files, rename_folders = scope_map[scope]
+
+    items, notices = build_rename_plan(
+        selected_targets,
+        rename_files=rename_files,
+        rename_folders=rename_folders,
+        allow_temp_sandbox=batch_allow_temp,
+    )
+    print("")
+    print(format_plan_report(items, notices, dry_run=True, empty_message="No eligible files or folders found."))
+
+    planned_count = sum(1 for item in items if item["status"] == "planned")
+    if planned_count == 0:
+        print("No items scheduled to rename.")
+        return
+
+    try:
+        confirm = input("Apply these renames now? (y/n): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nRename cancelled.")
+        return
+    if confirm not in {"y", "yes"}:
+        print("Rename cancelled.")
+        return
+
+    run_id, summary = apply_plan(items, selected_targets, rules_path, log_dir)
+    if run_id is None:
+        print("No items renamed.")
+        return
+    print(
+        f"Apply complete (run {run_id}): {summary['committed']} committed, "
+        f"{summary['skipped']} skipped, {summary['failed']} failed."
+    )
+    print(f"Undo log saved to: {log_dir / f'{run_id}.json'}")
+
+
 def run_interactive(
     targets: list[Path],
     rules_path: Path,
@@ -795,7 +1188,7 @@ def run_interactive(
     allow_temp_sandbox: bool = False,
     kebab_case: bool = False,
 ) -> int:
-    """Run the auto-scan dashboard and 5-option interactive terminal loop."""
+    """Run the auto-scan dashboard and 6-option interactive terminal loop."""
     current_targets = list(targets)
     allow_temp = allow_temp_sandbox
     kebab_enabled = bool(kebab_case)
@@ -816,7 +1209,7 @@ def run_interactive(
             cluster_count=len(discovered), kebab_case=kebab_enabled,
         )
         try:
-            choice = input("Enter choice (1-5): ").strip()
+            choice = input("Enter choice (1-6): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting Sweep.")
             return 0
@@ -833,10 +1226,12 @@ def run_interactive(
         elif choice == "4":
             _interactive_undo(log_dir)
         elif choice == "5":
+            _interactive_batch_rename(current_targets, allow_temp, rules_path, log_dir)
+        elif choice == "6":
             print("Goodbye.")
             return 0
         else:
-            print("Invalid choice. Please enter a number from 1 to 5.")
+            print("Invalid choice. Please enter a number from 1 to 6.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -850,6 +1245,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--kebab",
         action="store_true",
         help="Normalise destination filenames to lowercase kebab-case (opt-in).",
+    )
+    parser.add_argument(
+        "--rename-only",
+        action="store_true",
+        help="Rename eligible loose files in place to lowercase kebab-case without sorting into folders.",
+    )
+    parser.add_argument(
+        "--rename-folders",
+        action="store_true",
+        help="Opt-in: rename safe top-level subfolders inside target folders to lowercase kebab-case.",
     )
 
     subparsers = parser.add_subparsers(dest="command")
@@ -894,16 +1299,29 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: target folder not found: {', '.join(missing)}", file=sys.stderr)
             return 1
 
-    try:
-        rules = load_rules(args.rules)
-    except (OSError, json.JSONDecodeError, KeyError, ValueError) as exc:
-        print(f"Error loading rules from {args.rules}: {exc}", file=sys.stderr)
-        return 1
+    if args.rename_only or args.rename_folders:
+        items, notices = build_rename_plan(
+            targets,
+            rename_files=bool(args.rename_only),
+            rename_folders=bool(args.rename_folders),
+            allow_temp_sandbox=explicit_targets,
+        )
+        print(format_plan_report(
+            items, notices, dry_run=not args.apply,
+            empty_message="No eligible files or folders found.",
+        ))
+    else:
+        try:
+            rules = load_rules(args.rules)
+        except (OSError, json.JSONDecodeError, KeyError, ValueError) as exc:
+            print(f"Error loading rules from {args.rules}: {exc}", file=sys.stderr)
+            return 1
 
-    items, notices = build_plan(
-        targets, rules, allow_temp_sandbox=explicit_targets, kebab_case=args.kebab
-    )
-    print(format_plan_report(items, notices, dry_run=not args.apply))
+        items, notices = build_plan(
+            targets, rules, allow_temp_sandbox=explicit_targets, kebab_case=args.kebab
+        )
+        print(format_plan_report(items, notices, dry_run=not args.apply))
+
     if not args.apply:
         return 0
 

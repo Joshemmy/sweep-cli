@@ -403,7 +403,7 @@ class TestSweepV1(unittest.TestCase):
             "1", "no",
             "1", "yes",
             "4", "1",
-            "5",
+            "6",
         ])
         out_buf = io.StringIO()
         with (
@@ -435,7 +435,7 @@ class TestSweepV1(unittest.TestCase):
         # Part B: verify initial extension breakdown when sandbox target is active at startup.
         buf_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["5"])),
+            mock.patch("builtins.input", side_effect=iter(["6"])),
             contextlib.redirect_stdout(buf_b),
         ):
             code_b = sweep.run_interactive(
@@ -637,10 +637,10 @@ class TestSweepV1(unittest.TestCase):
         f2 = _make_old(self.target / "cobalt_atlas_two.docx", content=b"2")
         f3 = _make_old(self.target / "cobalt_atlas_three.txt", content=b"3")
 
-        # Guided sort (1): select group 1, decline saving to rules.json ('n'), then apply ('yes'), exit ('5').
+        # Guided sort (1): select group 1, decline saving to rules.json ('n'), then apply ('yes'), exit ('6').
         out_a = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["1", "1", "n", "yes", "5"])),
+            mock.patch("builtins.input", side_effect=iter(["1", "1", "n", "yes", "6"])),
             contextlib.redirect_stdout(out_a),
         ):
             code_a = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
@@ -659,7 +659,7 @@ class TestSweepV1(unittest.TestCase):
         sweep.undo_run(self.log_dir)
         out_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["1", "", "n", "1", "1", "yes", "n", "5"])),
+            mock.patch("builtins.input", side_effect=iter(["1", "", "n", "1", "1", "yes", "n", "6"])),
             contextlib.redirect_stdout(out_b),
         ):
             code_b = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
@@ -784,7 +784,7 @@ class TestSweepV1(unittest.TestCase):
         src = _make_old(self.target / "Meeting_Notes 2026!.TXT", content=b"notes")
         out = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["3", "1", "yes", "5"])),
+            mock.patch("builtins.input", side_effect=iter(["3", "1", "yes", "6"])),
             contextlib.redirect_stdout(out),
         ):
             code = sweep.run_interactive([self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True)
@@ -813,6 +813,239 @@ class TestSweepV1(unittest.TestCase):
             os.chdir(old_cwd)
         self.assertEqual(code, 0)
         self.assertIn("Title: Receipts", buf.getvalue())
+
+    def test_rename_only_multi_folder_dry_run_apply_and_undo(self) -> None:
+        folder_a = self.root / "BatchA"
+        folder_b = self.root / "BatchB"
+        f_a1 = _make_old(folder_a / "Q4_Report (Final)!.PDF", content=b"report")
+        f_a2 = _make_old(folder_a / "Case-Only.txt", content=b"case")
+        f_a_skip_lnk = _make_old(folder_a / "Shortcut.lnk", content=b"lnk")
+        f_a_skip_recent = _make_old(folder_a / "Fresh_Note.txt", age_hours=1.0, content=b"fresh")
+        f_a_reserved = _make_old(folder_a / "__CON__.txt", content=b"con")
+        f_a_empty = _make_old(folder_a / "---.txt", content=b"dash")
+        f_b1 = _make_old(folder_b / "Vacation Photo 01.JPG", content=b"pic")
+        f_b_already = _make_old(folder_b / "already-kebab.md", content=b"md")
+
+        # Dry-run by default: preview only, zero disk changes.
+        dry_buf = io.StringIO()
+        with contextlib.redirect_stdout(dry_buf):
+            dry_code = sweep.main([
+                "--rename-only",
+                "--target", str(folder_a),
+                "--target", str(folder_b),
+                "--log-dir", str(self.log_dir),
+            ])
+        self.assertEqual(dry_code, 0)
+        self.assertIn("DRY-RUN PREVIEW", dry_buf.getvalue())
+        self.assertIn("q4-report-final.pdf", dry_buf.getvalue())
+        self.assertIn("vacation-photo-01.jpg", dry_buf.getvalue())
+        self.assertTrue(f_a1.exists() and f_b1.exists())
+        self.assertFalse(self.log_dir.exists())
+
+        # Apply: files renamed in place without creating category folders.
+        apply_code = sweep.main([
+            "--rename-only", "--apply",
+            "--target", str(folder_a),
+            "--target", str(folder_b),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+        self.assertFalse((folder_a / "Documents").exists())
+        self.assertFalse((folder_b / "Images").exists())
+        self.assertEqual((folder_a / "q4-report-final.pdf").read_bytes(), b"report")
+        self.assertIn("case-only.txt", [p.name for p in folder_a.iterdir()])
+        self.assertEqual((folder_b / "vacation-photo-01.jpg").read_bytes(), b"pic")
+        self.assertTrue(f_a_skip_lnk.exists())
+        self.assertTrue(f_a_skip_recent.exists())
+        self.assertTrue(f_a_reserved.exists())
+        self.assertTrue(f_a_empty.exists())
+        self.assertTrue(f_b_already.exists())
+
+        # Undo restores original filenames cleanly, including case-only rename.
+        undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertIn("Q4_Report (Final)!.PDF", [p.name for p in folder_a.iterdir()])
+        self.assertIn("Case-Only.txt", [p.name for p in folder_a.iterdir()])
+        self.assertIn("Vacation Photo 01.JPG", [p.name for p in folder_b.iterdir()])
+        self.assertEqual(f_a1.read_bytes(), b"report")
+        self.assertEqual(f_a2.read_bytes(), b"case")
+        self.assertEqual(f_b1.read_bytes(), b"pic")
+
+    def test_rename_folders_safety_guards_and_collision_numbering(self) -> None:
+        sub_normal = self.target / "My Photos 2026!"
+        sub_normal.mkdir()
+        inner_file = _make_old(sub_normal / "Inner_Pic.JPG", content=b"pic")
+        sub_nested = sub_normal / "Nested Subfolder"
+        sub_nested.mkdir()
+
+        # Colliding folders and pre-existing kebab folder.
+        (self.target / "my-notes").mkdir()
+        (self.target / "My Notes").mkdir()
+        (self.target / "My_Notes!").mkdir()
+
+        # Empty/reserved folder names stay untouched.
+        (self.target / "---").mkdir()
+        (self.target / "__CON__").mkdir()
+
+        # Dot/hidden folders and folders containing project markers must be skipped.
+        dot_dir = self.target / ".Secret Folder"
+        dot_dir.mkdir()
+        markers = {
+            "Repo_Git": (".git", True),
+            "Node_App": ("package.json", False),
+            "Py_Pkg": ("pyproject.toml", False),
+            "Py_Reqs": ("requirements.txt", False),
+            "Py_DotVenv": (".venv", True),
+            "Py_Venv": ("venv", True),
+        }
+        protected_dirs: list[Path] = [dot_dir]
+        for folder_name, (marker_name, is_dir) in markers.items():
+            d = self.target / folder_name
+            d.mkdir()
+            marker_path = d / marker_name
+            if is_dir:
+                marker_path.mkdir()
+            else:
+                marker_path.write_text("marker", encoding="utf-8")
+            protected_dirs.append(d)
+
+        # Standalone --rename-folders renames safe top-level subfolders only.
+        apply_code = sweep.main([
+            "--rename-folders", "--apply",
+            "--target", str(self.target),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+
+        renamed_sub = self.target / "my-photos-2026"
+        self.assertTrue(renamed_sub.is_dir())
+        self.assertFalse(sub_normal.exists())
+        # Inner file and nested subfolder inside renamed folder stay untouched.
+        self.assertEqual((renamed_sub / "Inner_Pic.JPG").read_bytes(), b"pic")
+        self.assertTrue((renamed_sub / "Nested Subfolder").is_dir())
+        self.assertFalse(inner_file.exists())
+
+        # Collision numbering for folders.
+        self.assertTrue((self.target / "my-notes").is_dir())
+        self.assertTrue((self.target / "my-notes (1)").is_dir())
+        self.assertTrue((self.target / "my-notes (2)").is_dir())
+
+        # Empty/reserved and dot/project folders remain untouched.
+        self.assertTrue((self.target / "---").is_dir())
+        self.assertTrue((self.target / "__CON__").is_dir())
+        for protected in protected_dirs:
+            self.assertTrue(protected.is_dir(), f"Protected folder should not be renamed: {protected}")
+
+        # Full WAL undo restores all renamed folders cleanly.
+        undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertTrue(sub_normal.is_dir())
+        self.assertTrue((self.target / "My Notes").is_dir())
+        self.assertTrue((self.target / "My_Notes!").is_dir())
+        self.assertEqual(inner_file.read_bytes(), b"pic")
+
+    def test_rename_locked_folder_is_skipped_without_crashing(self) -> None:
+        locked_dir = self.target / "Busy Folder"
+        locked_dir.mkdir()
+        open_child = _make_old(locked_dir / "Open_File.txt", content=b"locked")
+        free_dir = self.target / "Free Folder"
+        free_dir.mkdir()
+
+        # Open a child file handle so Windows raises PermissionError on folder rename,
+        # and verify is_folder_locked pre-check also skips safely without crashing.
+        with open(open_child, "rb"):
+            exit_code = sweep.main([
+                "--rename-folders", "--apply",
+                "--target", str(self.target),
+                "--log-dir", str(self.log_dir),
+            ])
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(locked_dir.is_dir())
+        self.assertTrue(open_child.exists())
+        self.assertTrue((self.target / "free-folder").is_dir())
+
+        log_file = next(self.log_dir.glob("*.json"))
+        payload = json.loads(log_file.read_text(encoding="utf-8"))
+        statuses = {Path(e["source"]).name: e["status"] for e in payload["entries"]}
+        self.assertEqual(statuses["Busy Folder"], "skipped")
+        self.assertEqual(statuses["Free Folder"], "committed")
+
+        # Also verify pre-move is_folder_locked check marks folder as skipped.
+        free_dir_two = self.target / "Another_Dir"
+        free_dir_two.mkdir()
+        with mock.patch.object(sweep, "is_folder_locked", return_value=True):
+            items, _ = sweep.build_rename_plan(
+                [self.target], rename_files=False, rename_folders=True, allow_temp_sandbox=True
+            )
+        by_name = {Path(i["source"]).name: i for i in items}
+        self.assertEqual(by_name["Another_Dir"]["status"], "skipped")
+        self.assertIn("locked", by_name["Another_Dir"]["reason"].lower())
+
+    def test_rename_both_nested_targets_and_reverse_undo_order(self) -> None:
+        parent_sub = self.target / "Project Notes"
+        inner_file = _make_old(parent_sub / "Meeting Minutes_01.TXT", content=b"notes")
+        top_file = _make_old(self.target / "Top Summary!.PDF", content=b"top")
+
+        apply_code = sweep.main([
+            "--rename-only", "--rename-folders", "--apply",
+            "--target", str(self.target),
+            "--target", str(parent_sub),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+        renamed_dir = self.target / "project-notes"
+        self.assertTrue(renamed_dir.is_dir())
+        self.assertEqual((renamed_dir / "meeting-minutes-01.txt").read_bytes(), b"notes")
+        self.assertEqual((self.target / "top-summary.pdf").read_bytes(), b"top")
+
+        # Undo must restore parent folder before restoring inner file so paths stay valid.
+        undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertTrue(parent_sub.is_dir())
+        self.assertEqual(inner_file.read_bytes(), b"notes")
+        self.assertEqual(top_file.read_bytes(), b"top")
+
+    def test_interactive_batch_rename_option_and_scopes(self) -> None:
+        dir_one = self.root / "InteractiveOne"
+        dir_two = self.root / "InteractiveTwo"
+        f1 = _make_old(dir_one / "Budget Sheet 2026.XLSX", content=b"xl")
+        s1 = dir_one / "Raw Assets"
+        s1.mkdir()
+        f2 = _make_old(dir_two / "Design_Draft v2.PDF", content=b"pdf")
+        s2 = dir_two / "Old Exports"
+        s2.mkdir()
+
+        # Option 5 -> 6 (custom paths) -> dir_one, dir_two -> 'c' (both) -> 'n' (cancel)
+        # Option 5 -> 6 (custom paths) -> dir_one, dir_two -> 'a' (files only) -> 'y' (apply)
+        # Option 5 -> 6 (custom paths) -> dir_one -> 'b' (subfolders only) -> 'y' (apply)
+        # Option 6 -> Exit
+        inputs = iter([
+            "5", "6", f"{dir_one}, {dir_two}", "c", "n",
+            "5", "6", f"{dir_one}, {dir_two}", "a", "y",
+            "5", "6", str(dir_one), "b", "y",
+            "6",
+        ])
+        out_buf = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=inputs),
+            contextlib.redirect_stdout(out_buf),
+        ):
+            code = sweep.run_interactive(
+                [self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True
+            )
+
+        output = out_buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("5. Batch rename files or folders (kebab-case)", output)
+        self.assertIn("Rename cancelled.", output)
+        self.assertFalse(f1.exists())
+        self.assertFalse(f2.exists())
+        self.assertEqual((dir_one / "budget-sheet-2026.xlsx").read_bytes(), b"xl")
+        self.assertEqual((dir_two / "design-draft-v2.pdf").read_bytes(), b"pdf")
+        self.assertTrue((dir_one / "raw-assets").is_dir())
+        self.assertFalse(s1.exists())
+        # s2 was in dir_two which was not included in the 'b' run.
+        self.assertTrue(s2.is_dir())
 
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
