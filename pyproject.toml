@@ -3,7 +3,7 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "filesweep"
+name = "filesweep-cli"
 version = "3.0.0"
 description = "Safe, reversible Windows command-line file organiser."
 readme = "README.md"

@@ -18,15 +18,21 @@ Sweep tidies loose top-level files in your user folders without deleting or over
 * Windows 10 or Windows 11
 * Python 3.11 or newer (zero third-party runtime dependencies)
 
-## Installation (Optional Global Launcher)
+## Installation
 
-You can run `python sweep.py` directly from the repository, or install the `sweep` command globally into your Python environment in editable mode:
+Install the `sweep` command globally from PyPI:
 
 ```powershell
-pip install -e .
+pip install filesweep-cli
 ```
 
-Once installed, `sweep` works from any folder in Command Prompt or PowerShell while continuing to load `rules.json` from the repository directory.
+To upgrade an existing installation:
+
+```powershell
+pip install --upgrade filesweep-cli
+```
+
+From a local clone, you can also run `python sweep.py` directly or install in editable mode with `pip install -e .` (which loads `rules.json` from the repository directory).
 
 ## Quick Start
 
@@ -133,7 +139,7 @@ python -m unittest discover -s tests -v
 ## Project Layout
 
 ```text
-sweep-cli/
+filesweep-cli/
 ├── LICENSE
 ├── README.md
 ├── clustering.py

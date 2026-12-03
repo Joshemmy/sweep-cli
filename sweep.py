@@ -68,7 +68,7 @@ FALLBACK_VERSION = "3.0.0"
 def get_version() -> str:
     """Return the installed package version or fallback version string."""
     try:
-        return importlib.metadata.version("filesweep")
+        return importlib.metadata.version("filesweep-cli")
     except importlib.metadata.PackageNotFoundError:
         return FALLBACK_VERSION
 

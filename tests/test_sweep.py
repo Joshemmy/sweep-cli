@@ -1395,21 +1395,26 @@ class TestSweepV1(unittest.TestCase):
 
     def test_version_cli_flag_and_fallback(self) -> None:
         buf = io.StringIO()
-        with mock.patch("importlib.metadata.version", return_value="3.1.4"), contextlib.redirect_stdout(buf):
+        with (
+            mock.patch("importlib.metadata.version", return_value="3.1.4") as mock_version,
+            contextlib.redirect_stdout(buf),
+        ):
             with self.assertRaises(SystemExit) as ctx:
                 sweep.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), "sweep 3.1.4")
+        mock_version.assert_called_once_with("filesweep-cli")
 
         fallback_buf = io.StringIO()
         with (
-            mock.patch("importlib.metadata.version", side_effect=sweep.importlib.metadata.PackageNotFoundError),
+            mock.patch("importlib.metadata.version", side_effect=sweep.importlib.metadata.PackageNotFoundError) as mock_fb,
             contextlib.redirect_stdout(fallback_buf),
         ):
             with self.assertRaises(SystemExit) as fb_ctx:
                 sweep.main(["--version"])
         self.assertEqual(fb_ctx.exception.code, 0)
         self.assertEqual(fallback_buf.getvalue().strip(), f"sweep {sweep.FALLBACK_VERSION}")
+        mock_fb.assert_called_once_with("filesweep-cli")
 
     def test_wal_rich_metadata_undone_marking_and_descriptive_listing(self) -> None:
         from datetime import datetime, timezone
