@@ -395,15 +395,15 @@ class TestSweepV1(unittest.TestCase):
         _make_old(self.target / "initial.txt")
 
         # Part A: verify sweep.main([]) enters interactive mode when stdin is a TTY,
-        # switches to a custom sandbox folder (4 -> 5), previews (1), cancels apply (2 -> no),
-        # confirms apply (2 -> yes), undoes run 1 (3 -> 1), and exits (7).
+        # defaults kebab-case to OFF, switches to a custom sandbox folder (2 -> 5),
+        # runs guided sort and cancels apply (1 -> no), runs guided sort and applies (1 -> yes),
+        # undoes run 1 (4 -> 1), and exits (5).
         inputs = iter([
-            "4", "5", str(alt_target),
-            "1",
-            "2", "no",
-            "2", "yes",
-            "3", "1",
-            "7",
+            "2", "5", str(alt_target),
+            "1", "no",
+            "1", "yes",
+            "4", "1",
+            "5",
         ])
         out_buf = io.StringIO()
         with (
@@ -419,9 +419,11 @@ class TestSweepV1(unittest.TestCase):
         output = out_buf.getvalue()
         self.assertEqual(exit_code, 0)
         self.assertIn("=== Sweep v3 Interactive Mode ===", output)
-        self.assertIn("Kebab-case renaming: OFF", output)
-        self.assertIn("File types: .lnk: 1, .pdf: 1, .png: 1", output)
-        self.assertIn("Loose files found: 2 planned, 1 skipped", output)
+        self.assertIn("Naming mode: Original names (kebab-case: OFF)", output)
+        self.assertIn("3. Toggle kebab-case naming (currently OFF)", output)
+        self.assertNotIn("Naming mode: kebab-case: ON", output)
+        self.assertIn("Top extensions: .lnk: 1, .pdf: 1, .png: 1", output)
+        self.assertIn("Scan summary: 3 loose file(s) (2 ready to sort, 1 safely skipped)", output)
         self.assertIn("Title: Receipts", output)
         self.assertIn("Ext: Images", output)
         self.assertIn("Move cancelled.", output)
@@ -433,14 +435,15 @@ class TestSweepV1(unittest.TestCase):
         # Part B: verify initial extension breakdown when sandbox target is active at startup.
         buf_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["7"])),
+            mock.patch("builtins.input", side_effect=iter(["5"])),
             contextlib.redirect_stdout(buf_b),
         ):
             code_b = sweep.run_interactive(
                 [self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True
             )
         self.assertEqual(code_b, 0)
-        self.assertIn("File types: .txt: 1", buf_b.getvalue())
+        self.assertIn("Top extensions: .txt: 1", buf_b.getvalue())
+        self.assertIn("Naming mode: Original names (kebab-case: OFF)", buf_b.getvalue())
 
     def test_non_tty_no_flags_skips_interactive_menu(self) -> None:
         _make_old(self.target / "notes.txt")
@@ -634,16 +637,16 @@ class TestSweepV1(unittest.TestCase):
         f2 = _make_old(self.target / "cobalt_atlas_two.docx", content=b"2")
         f3 = _make_old(self.target / "cobalt_atlas_three.txt", content=b"3")
 
-        # Approve cluster for session only (answer 'n' to saving), preview (1), then apply (2 -> yes).
+        # Guided sort (1): select group 1, decline saving to rules.json ('n'), then apply ('yes'), exit ('5').
         out_a = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["5", "1", "n", "1", "2", "yes", "7"])),
+            mock.patch("builtins.input", side_effect=iter(["1", "1", "n", "yes", "5"])),
             contextlib.redirect_stdout(out_a),
         ):
             code_a = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
 
         self.assertEqual(code_a, 0)
-        self.assertIn("Suggested file groups: 1 found", out_a.getvalue())
+        self.assertIn("Smart file groups spotted: 1", out_a.getvalue())
         self.assertIn("Move 3 files in Downloads into 'Cobalt Atlas'", out_a.getvalue())
         self.assertIn("Cluster: Cobalt Atlas", out_a.getvalue())
         self.assertEqual(sandbox_rules.read_text(encoding="utf-8"), initial_rules_text)
@@ -651,16 +654,18 @@ class TestSweepV1(unittest.TestCase):
         self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_two.docx").exists())
         self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_three.txt").exists())
 
-        # Undo, then re-run and confirm saving cluster permanently to sandbox rules.json.
+        # Undo, then test pressing Enter to skip groups (preview shows Ext rules, cancel with 'n'),
+        # followed by selecting group 1 and saving it permanently to sandbox rules.json.
         sweep.undo_run(self.log_dir)
         out_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["5", "1", "yes", "7"])),
+            mock.patch("builtins.input", side_effect=iter(["1", "", "n", "1", "1", "yes", "n", "5"])),
             contextlib.redirect_stdout(out_b),
         ):
             code_b = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
 
         self.assertEqual(code_b, 0)
+        self.assertIn("Ext: Documents", out_b.getvalue())
         self.assertIn("Saved rule(s) to", out_b.getvalue())
         saved_data = json.loads(sandbox_rules.read_text(encoding="utf-8"))
         self.assertTrue(
@@ -691,13 +696,14 @@ class TestSweepV1(unittest.TestCase):
             with mock.patch("builtins.input", side_effect=EOFError):
                 sweep._interactive_undo(self.log_dir)
                 t_res, a_res = sweep._interactive_change_target([self.target], True)
-                sweep._interactive_review_clusters([cluster], set(), DEFAULT_RULES_PATH)
+                sel_res = sweep._interactive_select_clusters([cluster], DEFAULT_RULES_PATH)
             with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
                 sweep._interactive_undo(self.log_dir)
         self.assertEqual((t_res, a_res), ([self.target], True))
+        self.assertIsNone(sel_res)
         self.assertIn("Undo cancelled.", out.getvalue())
         self.assertIn("Target change cancelled.", out.getvalue())
-        self.assertIn("Cluster review cancelled.", out.getvalue())
+        self.assertIn("Guided sort cancelled.", out.getvalue())
 
     def test_kebab_case_normalisation_and_opt_in_default_off(self) -> None:
         self.assertEqual(sweep.normalise_kebab_stem("My_Report 2026 (Final)!"), "my-report-2026-final")
@@ -778,16 +784,18 @@ class TestSweepV1(unittest.TestCase):
         src = _make_old(self.target / "Meeting_Notes 2026!.TXT", content=b"notes")
         out = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["6", "1", "2", "yes", "7"])),
+            mock.patch("builtins.input", side_effect=iter(["3", "1", "yes", "5"])),
             contextlib.redirect_stdout(out),
         ):
             code = sweep.run_interactive([self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True)
 
         text = out.getvalue()
         self.assertEqual(code, 0)
-        self.assertIn("6. Kebab-case renaming: OFF", text)
+        self.assertIn("Naming mode: Original names (kebab-case: OFF)", text)
+        self.assertIn("3. Toggle kebab-case naming (currently OFF)", text)
         self.assertIn("Kebab-case renaming is now ON.", text)
-        self.assertIn("6. Kebab-case renaming: ON", text)
+        self.assertIn("Naming mode: kebab-case: ON", text)
+        self.assertIn("3. Toggle kebab-case naming (currently ON)", text)
         self.assertIn("meeting-notes-2026.txt", text)
         self.assertFalse(src.exists())
         self.assertEqual((self.target / "Documents" / "meeting-notes-2026.txt").read_bytes(), b"notes")

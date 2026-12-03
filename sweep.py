@@ -524,33 +524,38 @@ def _print_interactive_header(
     items: list[dict],
     notices: list[str],
     cluster_count: int = 0,
-    approved_count: int = 0,
     kebab_case: bool = False,
 ) -> None:
-    """Display target folders, loose file breakdown, and numbered menu."""
+    """Display the auto-scan dashboard and 5-option interactive menu."""
     ext_counts, planned, skipped = _summarise_loose_files(items)
+    total_files = planned + skipped
     print("\n=== Sweep v3 Interactive Mode ===")
-    print("Current target folder(s):")
+    print("Folder(s):")
     for target in targets:
         resolved = target.resolve(strict=False)
         marker = "" if resolved.exists() and resolved.is_dir() else " (not found)"
         print(f"  - {resolved}{marker}")
     for notice in notices:
         print(f"Notice: {notice}")
-    breakdown = ", ".join(f"{ext}: {cnt}" for ext, cnt in ext_counts) if ext_counts else "none"
-    print(f"\nLoose files found: {planned} planned, {skipped} skipped")
-    print(f"File types: {breakdown}")
+
+    print(f"Scan summary: {total_files} loose file(s) ({planned} ready to sort, {skipped} safely skipped)")
+    top_exts = ext_counts[:6]
+    breakdown = ", ".join(f"{ext}: {cnt}" for ext, cnt in top_exts) if top_exts else "none"
+    if len(ext_counts) > 6:
+        breakdown += f", +{len(ext_counts) - 6} more"
+    print(f"Top extensions: {breakdown}")
     if cluster_count:
-        print(f"Suggested file groups: {cluster_count} found ({approved_count} selected for this run)")
+        print(f"Smart file groups spotted: {cluster_count}")
+
     kebab_state = "ON" if kebab_case else "OFF"
+    naming_mode = "kebab-case: ON" if kebab_case else "Original names (kebab-case: OFF)"
+    print(f"Naming mode: {naming_mode}")
     print("\nChoose an option:")
-    print("  1. Preview full move plan")
-    print("  2. Apply move plan")
-    print("  3. Undo a previous run")
-    print("  4. Change target folder")
-    print("  5. Review suggested file groups")
-    print(f"  6. Kebab-case renaming: {kebab_state}")
-    print("  7. Exit")
+    print("  1. Guided sort (review groups, preview plan, then apply)")
+    print("  2. Switch folder")
+    print(f"  3. Toggle kebab-case naming (currently {kebab_state})")
+    print("  4. Undo a previous run")
+    print("  5. Exit")
 
 
 def _interactive_undo(log_dir: Path) -> None:
@@ -680,40 +685,31 @@ def save_clusters_to_rules(rules_path: Path, clusters: list[CandidateCluster]) -
     return saved_labels
 
 
-def _cluster_key(cluster: CandidateCluster) -> tuple[str, tuple[str, ...]]:
-    return (_collision_key(cluster.target), cluster.keywords)
-
-
-def _interactive_review_clusters(
+def _interactive_select_clusters(
     discovered: list[CandidateCluster],
-    approved_keys: set[tuple[str, tuple[str, ...]]],
     rules_path: Path,
-) -> None:
-    """Display suggested file groups and let the user select or save them."""
+) -> list[CandidateCluster] | None:
+    """Step A of guided sort: let the user select smart groups or press Enter to skip."""
     if not discovered:
-        print("\nNo suggested file groups (3 or more similarly named files) found.")
-        return
+        return []
 
-    print("\nSuggested file groups (3+ similarly named files):")
+    print("\nSmart file groups (3+ similarly named files):")
     for idx, cluster in enumerate(discovered, start=1):
-        status = " [selected]" if _cluster_key(cluster) in approved_keys else ""
         samples = ", ".join(cluster.sample_names)
         print(
             f"  {idx}. Move {len(cluster.item_indices)} files in {cluster.target.name} "
-            f"into '{cluster.label}'{status}"
+            f"into '{cluster.label}'"
         )
         print(f"     Examples: {samples}")
-    print("  0. Go back")
     try:
         raw = input(
-            "Select group numbers to use for this run (e.g. 1 or 1,2, 'all', or 0 to go back): "
+            "Select group numbers to include (e.g. 1 or 1,2, 'all', or press Enter to skip): "
         ).strip().lower()
     except (EOFError, KeyboardInterrupt):
-        print("\nCluster review cancelled.")
-        return
+        print("\nGuided sort cancelled.")
+        return None
     if raw in {"", "0"}:
-        print("Cluster review cancelled.")
-        return
+        return []
 
     selected: list[CandidateCluster] = []
     if raw == "all":
@@ -724,34 +720,72 @@ def _interactive_review_clusters(
         for tok in tokens:
             if not tok.isdigit() or not (1 <= int(tok) <= len(discovered)):
                 print(f"Invalid selection: {tok}")
-                return
+                return None
             num = int(tok)
             if num not in seen_idx:
                 seen_idx.add(num)
                 selected.append(discovered[num - 1])
 
-    for cluster in selected:
-        approved_keys.add(_cluster_key(cluster))
-    print(
-        f"Selected {len(selected)} file group(s) for this run "
-        "(use option 1 to preview or option 2 to apply)."
-    )
-
     try:
         save_ans = input("Save selected group(s) to rules.json for future runs too? (y/n): ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         print("\nSkipped saving to rules.json.")
-        return
+        return selected
     if save_ans in {"y", "yes"}:
         try:
             saved = save_clusters_to_rules(rules_path, selected)
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             print(f"Unable to save rules to {rules_path}: {exc}")
-            return
+            return selected
         if saved:
             print(f"Saved rule(s) to {rules_path}: {', '.join(saved)}")
         else:
             print("Selected group rule(s) already exist in rules.json.")
+    return selected
+
+
+def _interactive_guided_sort(
+    items: list[dict],
+    notices: list[str],
+    discovered: list[CandidateCluster],
+    targets: list[Path],
+    rules_path: Path,
+    log_dir: Path,
+    kebab_case: bool,
+) -> None:
+    """Run the linear guided sort flow: groups -> preview -> confirm and apply."""
+    selected_clusters = _interactive_select_clusters(discovered, rules_path)
+    if selected_clusters is None:
+        return
+    if selected_clusters:
+        apply_clusters_to_plan(items, selected_clusters, resolve_collision, kebab_case=kebab_case)
+
+    print("")
+    print(format_plan_report(items, notices, dry_run=True))
+
+    planned_count = sum(1 for item in items if item["status"] == "planned")
+    if planned_count == 0:
+        print("No files scheduled to move.")
+        return
+
+    try:
+        confirm = input("Apply these moves now? (y/n): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nMove cancelled.")
+        return
+    if confirm not in {"y", "yes"}:
+        print("Move cancelled.")
+        return
+
+    run_id, summary = apply_plan(items, targets, rules_path, log_dir)
+    if run_id is None:
+        print("No files moved.")
+        return
+    print(
+        f"Apply complete (run {run_id}): {summary['committed']} committed, "
+        f"{summary['skipped']} skipped, {summary['failed']} failed."
+    )
+    print(f"Undo log saved to: {log_dir / f'{run_id}.json'}")
 
 
 def run_interactive(
@@ -761,10 +795,10 @@ def run_interactive(
     allow_temp_sandbox: bool = False,
     kebab_case: bool = False,
 ) -> int:
-    """Run the numbered interactive terminal menu loop."""
+    """Run the auto-scan dashboard and 5-option interactive terminal loop."""
     current_targets = list(targets)
     allow_temp = allow_temp_sandbox
-    approved_keys: set[tuple[str, tuple[str, ...]]] = set()
+    kebab_enabled = bool(kebab_case)
     while True:
         try:
             rules = load_rules(rules_path)
@@ -773,69 +807,36 @@ def run_interactive(
             return 1
 
         items, notices = build_plan(
-            current_targets, rules, allow_temp_sandbox=allow_temp, kebab_case=kebab_case
+            current_targets, rules, allow_temp_sandbox=allow_temp, kebab_case=kebab_enabled
         )
         discovered = discover_clusters(items)
-        active_clusters = [c for c in discovered if _cluster_key(c) in approved_keys]
-        if active_clusters:
-            apply_clusters_to_plan(items, active_clusters, resolve_collision, kebab_case=kebab_case)
 
         _print_interactive_header(
             current_targets, items, notices,
-            cluster_count=len(discovered), approved_count=len(active_clusters),
-            kebab_case=kebab_case,
+            cluster_count=len(discovered), kebab_case=kebab_enabled,
         )
         try:
-            choice = input("Enter choice (1-7): ").strip()
+            choice = input("Enter choice (1-5): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting Sweep.")
             return 0
 
         if choice == "1":
-            print("")
-            print(format_plan_report(items, notices, dry_run=True))
+            _interactive_guided_sort(
+                items, notices, discovered, current_targets, rules_path, log_dir, kebab_enabled
+            )
         elif choice == "2":
-            planned_count = sum(1 for item in items if item["status"] == "planned")
-            if planned_count == 0:
-                print("No files scheduled to move.")
-                continue
-            try:
-                confirm = input(
-                    f"Proceed to move {planned_count} file(s)? Type 'yes' to confirm: "
-                ).strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                print("\nMove cancelled.")
-                continue
-            if confirm not in {"y", "yes"}:
-                print("Move cancelled.")
-                continue
-            run_id, summary = apply_plan(items, current_targets, rules_path, log_dir)
-            approved_keys.clear()
-            if run_id is None:
-                print("No files moved.")
-            else:
-                print(
-                    f"Apply complete (run {run_id}): {summary['committed']} committed, "
-                    f"{summary['skipped']} skipped, {summary['failed']} failed."
-                )
-                print(f"Undo log saved to: {log_dir / f'{run_id}.json'}")
+            current_targets, allow_temp = _interactive_change_target(current_targets, allow_temp)
         elif choice == "3":
-            _interactive_undo(log_dir)
+            kebab_enabled = not kebab_enabled
+            print(f"Kebab-case renaming is now {'ON' if kebab_enabled else 'OFF'}.")
         elif choice == "4":
-            new_targets, new_allow = _interactive_change_target(current_targets, allow_temp)
-            if new_targets != current_targets or new_allow != allow_temp:
-                approved_keys.clear()
-            current_targets, allow_temp = new_targets, new_allow
+            _interactive_undo(log_dir)
         elif choice == "5":
-            _interactive_review_clusters(discovered, approved_keys, rules_path)
-        elif choice == "6":
-            kebab_case = not kebab_case
-            print(f"Kebab-case renaming is now {'ON' if kebab_case else 'OFF'}.")
-        elif choice == "7":
             print("Goodbye.")
             return 0
         else:
-            print("Invalid choice. Please enter a number from 1 to 7.")
+            print("Invalid choice. Please enter a number from 1 to 5.")
 
 
 def build_parser() -> argparse.ArgumentParser:

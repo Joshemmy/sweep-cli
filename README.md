@@ -54,15 +54,13 @@ sweep undo --run 20260101T120000Z_ab12cd34
 
 ### Interactive Mode
 
-Running `sweep` (or `python sweep.py`) with no arguments in an interactive terminal opens a numbered menu showing loose-file counts, file types, and any suggested file groups:
+Running `sweep` (or `python sweep.py`) with no arguments in an interactive terminal runs an immediate read-only scan and displays a compact dashboard (target folders, scan summary, top extensions, any smart file groups spotted, and the active naming mode, which defaults to `Original names (kebab-case: OFF)`), followed by a 5-option menu:
 
-1. Preview full move plan
-2. Apply move plan (requires typing `yes` to confirm)
-3. Undo a previous run
-4. Change target folder (`Downloads`, `Desktop`, `Documents`, all defaults, or a custom path)
-5. Review suggested file groups
-6. Kebab-case renaming: OFF/ON (opt-in toggle; OFF by default)
-7. Exit
+1. Guided sort (review groups, preview plan, then apply)
+2. Switch folder (`Downloads`, `Desktop`, `Documents`, all defaults, or a custom path)
+3. Toggle kebab-case naming (currently OFF/ON; opt-in, defaults to OFF)
+4. Undo a previous run
+5. Exit
 
 Redirected or piped output (`sweep > plan.txt`) automatically bypasses interactive mode and prints the read-only dry-run table.
 
@@ -83,7 +81,7 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 Sweep evaluates eligible loose files in three ordered stages:
 
 1. **Title rules (`title_rules`):** Keywords in `rules.json` are matched first against filename stems using word-boundary patterns, routing matching files into named buckets (such as `Receipts`, `Presentations`, `Transcripts`, or `Diagrams`) before extension checks run.
-2. **Auto-discovered file groups (interactive option `5`):** Inspects only eligible `planned` filenames (never skipped files or file contents), strips noise words (stopwords, media tags, versions, months, short titles, and standalone numbers), and surfaces non-overlapping 1- or 2-token groups of 3 or more files within the same target folder. Approved groups apply to the current session and can optionally be saved to `rules.json`.
+2. **Auto-discovered file groups (in Guided sort, option `1`):** Inspects only eligible `planned` filenames (never skipped files or file contents), strips noise words (stopwords, media tags, versions, months, short titles, and standalone numbers), and surfaces non-overlapping 1- or 2-token groups of 3 or more files within the same target folder. Approved groups apply to the current run and can optionally be saved to `rules.json`.
 3. **Extension rules (`rules`):** Remaining files are sorted in order into `Documents`, `Images`, `Video`, `Audio`, `Archives`, `Installers`, or `Other` (`*`).
 
 ## Built-in Safety Guards
