@@ -1,0 +1,150 @@
+{
+  "title_rules": [
+    {
+      "bucket": "Receipts",
+      "keywords": [
+        "receipt",
+        "invoice"
+      ]
+    },
+    {
+      "bucket": "Presentations",
+      "keywords": [
+        "slide",
+        "slides",
+        "presentation",
+        "deck"
+      ]
+    },
+    {
+      "bucket": "Transcripts",
+      "keywords": [
+        "transcription",
+        "transcript"
+      ]
+    },
+    {
+      "bucket": "Diagrams",
+      "keywords": [
+        "dfd",
+        "flowchart",
+        "architecture",
+        "schematic"
+      ]
+    },
+    {
+      "bucket": "Projects",
+      "keywords": [
+        "cabanca",
+        "vccn",
+        "nocopo"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "category": "Documents",
+      "extensions": [
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".txt",
+        ".rtf",
+        ".odt",
+        ".xls",
+        ".xlsx",
+        ".csv",
+        ".ppt",
+        ".pptx",
+        ".ods",
+        ".odp",
+        ".md",
+        ".epub",
+        ".html",
+        ".htm",
+        ".drawio",
+        ".thmx"
+      ]
+    },
+    {
+      "category": "Images",
+      "extensions": [
+        ".jpg",
+        ".jpeg",
+        ".jfif",
+        ".png",
+        ".gif",
+        ".bmp",
+        ".webp",
+        ".svg",
+        ".ico",
+        ".tif",
+        ".tiff",
+        ".heic",
+        ".raw"
+      ]
+    },
+    {
+      "category": "Video",
+      "extensions": [
+        ".mp4",
+        ".mkv",
+        ".avi",
+        ".mov",
+        ".wmv",
+        ".flv",
+        ".webm",
+        ".m4v",
+        ".mpeg",
+        ".mpg",
+        ".srt"
+      ]
+    },
+    {
+      "category": "Audio",
+      "extensions": [
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".aac",
+        ".ogg",
+        ".wma",
+        ".m4a",
+        ".opus"
+      ]
+    },
+    {
+      "category": "Archives",
+      "extensions": [
+        ".zip",
+        ".rar",
+        ".7z",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".iso"
+      ]
+    },
+    {
+      "category": "Installers",
+      "extensions": [
+        ".exe",
+        ".msi",
+        ".msix",
+        ".msixbundle",
+        ".appx",
+        ".apk",
+        ".apkm",
+        ".whl"
+      ]
+    },
+    {
+      "category": "Other",
+      "extensions": [
+        "*"
+      ]
+    }
+  ]
+}
+

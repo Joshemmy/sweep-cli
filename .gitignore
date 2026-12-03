@@ -1,0 +1,7 @@
+﻿__pycache__/
+*.pyc
+dry_run_check.txt
+docs_check.txt
+*_backup.py
+*_backup.json
+.sweep/
