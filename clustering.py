@@ -55,6 +55,9 @@ FOLDER_PROJECT_MARKERS = frozenset({
     ".git", "package.json", "pyproject.toml", "requirements.txt", ".venv", "venv",
 })
 PROJECT_MARKER_EXTS = frozenset({".blend", ".aep", ".prproj"})
+CLOUD_SYNC_FOLDER_NAMES = frozenset({
+    "onedrive", "dropbox", "google drive", "googledrive", "iclouddrive", "icloud drive",
+})
 DEFAULT_FALLBACK_CATEGORIES = frozenset({
     "documents", "images", "video", "audio", "archives", "installers", "other",
 })
@@ -147,6 +150,12 @@ def tokenise_stem(stem: str) -> list[str]:
     return tokens
 
 
+def is_cloud_sync_folder_name(name: str) -> bool:
+    """Return True if folder name matches a known cloud-sync root folder."""
+    low = name.strip().lower()
+    return low in CLOUD_SYNC_FOLDER_NAMES or low.startswith("onedrive - ")
+
+
 def detect_folder_project_marker(folder: Path) -> tuple[str | None, str | None]:
     """Inspect folder for project markers; return (marker_name, error_reason)."""
     try:
@@ -197,7 +206,7 @@ def build_existing_folder_index(
         lower = name.lower()
         if name.startswith(".") or name.startswith("~$"):
             continue
-        if lower in _SYSTEM_FOLDER_NAMES or lower in {".venv", "venv"}:
+        if lower in _SYSTEM_FOLDER_NAMES or lower in {".venv", "venv"} or is_cloud_sync_folder_name(name):
             continue
         sub_path = Path(entry.path)
         if is_system_path_fn is not None and is_system_path_fn(sub_path):

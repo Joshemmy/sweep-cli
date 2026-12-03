@@ -1279,6 +1279,119 @@ class TestSweepV1(unittest.TestCase):
         clusters = clustering.discover_clusters(items)
         self.assertEqual([(c.label, len(c.item_indices)) for c in clusters], [("Budget", 3)])
 
+    def test_rename_folders_and_inner_files_shields_wal_order_and_undo(self) -> None:
+        # Safe subfolder with messy inner files, collision, temp file, and reserved fallback.
+        proj_dir = self.target / "My Project"
+        draft = _make_old(proj_dir / "Draft FINAL.pdf", content=b"draft-final-bytes")
+        draft_dup = _make_old(proj_dir / "Draft_Final!.PDF", content=b"draft-dup-bytes")
+        office_tmp = _make_old(proj_dir / "~$Draft FINAL.pdf", content=b"office-tmp")
+        reserved_inner = _make_old(proj_dir / "__CON__.txt", content=b"con-inner")
+
+        # Already-kebab subfolder with messy inner file still renames the inner file.
+        kebab_dir = self.target / "already-kebab"
+        inner_messy = _make_old(kebab_dir / "Meeting Notes_2026!.TXT", content=b"notes-bytes")
+
+        # Cloud-sync root folders, dot folders, and project-marker folders must stay untouched
+        # along with any files inside them.
+        shielded_files: list[Path] = []
+        for cloud_name in ("OneDrive", "OneDrive - Acme", "Dropbox", "Google Drive", "iCloudDrive"):
+            c_dir = self.target / cloud_name
+            shielded_files.append(_make_old(c_dir / "Messy Cloud File.PDF", content=b"cloud"))
+
+        dot_dir = self.target / ".Secret Workspace"
+        shielded_files.append(_make_old(dot_dir / "Secret File.TXT", content=b"secret"))
+
+        marker_dir = self.target / "Web App"
+        marker_dir.mkdir()
+        (marker_dir / "package.json").write_text("{}", encoding="utf-8")
+        shielded_files.append(_make_old(marker_dir / "App Notes.MD", content=b"app"))
+
+        # Dry-run preview first: must not modify disk or create logs.
+        dry_buf = io.StringIO()
+        with contextlib.redirect_stdout(dry_buf):
+            dry_code = sweep.main([
+                "--rename-only", "--rename-folders",
+                "--target", str(self.target),
+                "--log-dir", str(self.log_dir),
+            ])
+        self.assertEqual(dry_code, 0)
+        self.assertIn("DRY-RUN PREVIEW", dry_buf.getvalue())
+        self.assertIn("draft-final.pdf", dry_buf.getvalue())
+        self.assertIn("my-project", dry_buf.getvalue())
+        self.assertTrue(proj_dir.is_dir() and draft.exists())
+        self.assertFalse(self.log_dir.exists())
+
+        # Apply: renames inner files first, then parent folder, skipping shielded folders.
+        apply_code = sweep.main([
+            "--rename-only", "--rename-folders", "--apply",
+            "--target", str(self.target),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+
+        renamed_proj = self.target / "my-project"
+        self.assertTrue(renamed_proj.is_dir())
+        self.assertFalse(proj_dir.exists())
+        self.assertEqual((renamed_proj / "draft-final.pdf").read_bytes(), b"draft-final-bytes")
+        self.assertEqual((renamed_proj / "draft-final (1).pdf").read_bytes(), b"draft-dup-bytes")
+        self.assertEqual((renamed_proj / "~$Draft FINAL.pdf").read_bytes(), b"office-tmp")
+        self.assertEqual((renamed_proj / "__CON__.txt").read_bytes(), b"con-inner")
+        self.assertEqual((kebab_dir / "meeting-notes-2026.txt").read_bytes(), b"notes-bytes")
+        self.assertFalse(inner_messy.exists())
+
+        for shielded in shielded_files:
+            self.assertTrue(shielded.exists(), f"Shielded file must stay untouched: {shielded}")
+            self.assertTrue(shielded.parent.is_dir())
+
+        # Verify WAL entry ordering: inner files precede their parent folder.
+        log_file = next(self.log_dir.glob("*.json"))
+        log_payload = json.loads(log_file.read_text(encoding="utf-8"))
+        committed_entries = [e for e in log_payload["entries"] if e["status"] == "committed"]
+        inner_idx = next(i for i, e in enumerate(committed_entries) if Path(e["source"]).name == "Draft FINAL.pdf")
+        folder_idx = next(i for i, e in enumerate(committed_entries) if Path(e["source"]).name == "My Project")
+        self.assertLess(inner_idx, folder_idx)
+
+        # Undo restores both parent folder name and original inner filenames byte for byte.
+        undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertTrue(proj_dir.is_dir())
+        self.assertFalse(renamed_proj.exists())
+        self.assertEqual(draft.read_bytes(), b"draft-final-bytes")
+        self.assertEqual(draft_dup.read_bytes(), b"draft-dup-bytes")
+        self.assertEqual(office_tmp.read_bytes(), b"office-tmp")
+        self.assertEqual(reserved_inner.read_bytes(), b"con-inner")
+        self.assertEqual(inner_messy.read_bytes(), b"notes-bytes")
+
+        # PermissionError during inner-file rename marks entry skipped without crashing.
+        perm_dir = self.root / "PermBox"
+        perm_file = _make_old(perm_dir / "Sub Safe" / "Locked Inner.TXT", content=b"perm")
+        items, _ = sweep.build_rename_plan(
+            [perm_dir], rename_files=True, rename_folders=True, allow_temp_sandbox=True
+        )
+        with mock.patch("sweep.shutil.move", side_effect=PermissionError("Access denied")):
+            perm_run_id, perm_summary = sweep.apply_plan(items, [perm_dir], DEFAULT_RULES_PATH, self.log_dir)
+        self.assertIsNotNone(perm_run_id)
+        self.assertEqual(perm_summary["failed"], 0)
+        self.assertEqual(perm_summary["skipped"], 1)
+        self.assertEqual(perm_summary["committed"], 1)
+        self.assertTrue((perm_dir / "sub-safe" / "Locked Inner.TXT").exists())
+        self.assertFalse(perm_file.exists())
+
+        # Interactive option 5 -> scope 'c' ("Folders and files inside them") -> 'y'.
+        inter_root = self.root / "InteractiveNested"
+        inter_sub = inter_root / "Client Docs"
+        inter_inner = _make_old(inter_sub / "Invoice Draft!.PDF", content=b"inter-inner")
+        inter_out = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["5", "6", str(inter_root), "c", "y", "6"])),
+            contextlib.redirect_stdout(inter_out),
+        ):
+            inter_code = sweep.run_interactive([self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True)
+        self.assertEqual(inter_code, 0)
+        self.assertIn("Folders and files inside them", inter_out.getvalue())
+        self.assertEqual((inter_root / "client-docs" / "invoice-draft.pdf").read_bytes(), b"inter-inner")
+        self.assertFalse(inter_inner.exists())
+
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
         clustering_src = (REPO_ROOT / "clustering.py").read_text(encoding="utf-8")

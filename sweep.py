@@ -25,6 +25,7 @@ from clustering import (
     build_existing_folder_index,
     detect_folder_project_marker,
     discover_clusters,
+    is_cloud_sync_folder_name,
     match_existing_folder,
     normalise_kebab_filename,
     normalise_kebab_folder_name,
@@ -448,68 +449,55 @@ def _evaluate_rename_folder(
     reserved: set[str],
     project_marker: str | None,
     allow_temp_subdir: bool,
-) -> dict:
-    """Evaluate one top-level subfolder for in-place kebab-case renaming."""
+) -> tuple[dict, bool]:
+    """Evaluate one top-level subfolder; return (plan_record, is_safe_for_inner_files)."""
     src = Path(entry.path)
+    def _unsafe_skip(reason: str) -> tuple[dict, bool]:
+        rec = _skip_record(src, reason)
+        rec["entry_type"] = "folder"
+        return rec, False
+
     if entry.is_symlink():
-        rec = _skip_record(src, "Symbolic link")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip("Symbolic link")
     if is_system_path(src, allow_temp_subdir=allow_temp_subdir):
-        rec = _skip_record(src, "Protected system path")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip("Protected system path")
     if src.name.startswith("."):
-        rec = _skip_record(src, "Hidden or dot folder")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip("Hidden or dot folder")
     if src.name.startswith("~$"):
-        rec = _skip_record(src, "Temporary folder (~$)")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip("Temporary folder (~$)")
     if project_marker is not None:
-        rec = _skip_record(src, f"Project-safe mode: marker '{project_marker}' present")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip(f"Project-safe mode: marker '{project_marker}' present")
     if src.name.lower() in {".git", ".venv", "venv"}:
-        rec = _skip_record(src, f"Protected project folder ({src.name})")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip(f"Protected project folder ({src.name})")
+    if is_cloud_sync_folder_name(src.name):
+        return _unsafe_skip(f"Protected cloud-sync root folder ({src.name})")
     if is_cloud_placeholder(src):
-        rec = _skip_record(src, "OneDrive cloud-only placeholder")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip("OneDrive cloud-only placeholder")
 
     folder_marker, inspect_err = detect_folder_project_marker(src)
     if inspect_err is not None:
-        rec = _skip_record(src, inspect_err)
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip(inspect_err)
     if folder_marker is not None:
-        rec = _skip_record(src, f"Project folder: marker '{folder_marker}' present")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip(f"Project folder: marker '{folder_marker}' present")
     if is_folder_locked(src):
-        rec = _skip_record(src, "Folder locked by another process")
-        rec["entry_type"] = "folder"
-        return rec
+        return _unsafe_skip("Folder locked by another process")
 
     kebab_name = normalise_kebab_stem(src.name)
     if not kebab_name:
         rec = _skip_record(src, "Original name preserved (empty or reserved after normalisation)")
         rec["entry_type"] = "folder"
-        return rec
+        return rec, True
     if kebab_name == src.name:
         rec = _skip_record(src, "Already in kebab-case")
         rec["entry_type"] = "folder"
-        return rec
+        return rec, True
 
     planned_dest = resolve_collision(target / kebab_name, reserved, same_source=src)
     return {
         "source": str(src), "destination": str(planned_dest),
         "category": "Folder renames", "rule": "Rename: Folder",
         "status": "planned", "reason": "", "entry_type": "folder",
-    }
+    }, True
 
 
 def build_plan(
@@ -561,6 +549,16 @@ def build_plan(
     return items, notices
 
 
+def _append_unique_rename(
+    rec: dict, items: list[dict], seen_entries: set[tuple[str, str]]
+) -> None:
+    """Append a rename record if its (entry_type, source) has not been queued yet."""
+    key = (str(rec.get("entry_type", "file")), _collision_key(Path(rec["source"])))
+    if key not in seen_entries:
+        seen_entries.add(key)
+        items.append(rec)
+
+
 def build_rename_plan(
     targets: list[Path],
     rename_files: bool = True,
@@ -572,6 +570,7 @@ def build_rename_plan(
     current_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
     reserved: set[str] = set()
     seen_targets: set[str] = set()
+    seen_entries: set[tuple[str, str]] = set()
     items: list[dict] = []
     notices: list[str] = []
 
@@ -599,13 +598,28 @@ def build_rename_plan(
         for entry in entries:
             is_dir = entry.is_dir(follow_symlinks=False)
             if is_dir and rename_folders:
-                items.append(
-                    _evaluate_rename_folder(entry, target, reserved, marker, allow_temp_sandbox)
+                folder_rec, is_safe_folder = _evaluate_rename_folder(
+                    entry, target, reserved, marker, allow_temp_sandbox
                 )
+                _append_unique_rename(folder_rec, items, seen_entries)
+                if rename_files and is_safe_folder:
+                    subfolder = Path(entry.path)
+                    try:
+                        sub_entries = sorted(os.scandir(subfolder), key=lambda e: e.name.lower())
+                    except OSError as exc:
+                        notices.append(f"Unable to read subfolder {subfolder}: {exc}")
+                        continue
+                    for sub_entry in sub_entries:
+                        if not sub_entry.is_dir(follow_symlinks=False):
+                            file_rec = _evaluate_rename_file(
+                                sub_entry, subfolder, current_ts, reserved, None, allow_temp_sandbox
+                            )
+                            _append_unique_rename(file_rec, items, seen_entries)
             elif not is_dir and rename_files:
-                items.append(
-                    _evaluate_rename_file(entry, target, current_ts, reserved, marker, allow_temp_sandbox)
+                file_rec = _evaluate_rename_file(
+                    entry, target, current_ts, reserved, marker, allow_temp_sandbox
                 )
+                _append_unique_rename(file_rec, items, seen_entries)
 
     # Order deeper paths and files before shallower folders so forward apply and reverse undo stay valid.
     items.sort(
@@ -712,9 +726,10 @@ def apply_plan(
             entry["status"] = "committed"
             summary["committed"] += 1
         except PermissionError as exc:
-            if is_folder:
+            if is_folder or str(entry.get("rule", "")).startswith("Rename:"):
+                label = "Folder" if is_folder else "File"
                 entry["status"] = "skipped"
-                entry["reason"] = f"Folder locked or permission denied: {exc}"
+                entry["reason"] = f"{label} locked or permission denied: {exc}"
                 summary["skipped"] += 1
             else:
                 entry["status"] = "failed"
@@ -1182,7 +1197,7 @@ def _interactive_batch_rename(
     print("\nSelect items to rename to kebab-case:")
     print("  a. Files only (top-level loose files, in place)")
     print("  b. Subfolders in root folder only (top-level subfolders)")
-    print("  c. Both files and subfolders")
+    print("  c. Folders and files inside them (top-level files, safe subfolders, and files inside them)")
     print("  0. Cancel")
     try:
         scope = input("Choose scope (a/b/c, or 0 to cancel): ").strip().lower()
@@ -1309,7 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rename-folders",
         action="store_true",
-        help="Opt-in: rename safe top-level subfolders inside target folders to lowercase kebab-case.",
+        help="Opt-in: rename safe top-level subfolders (and files inside them when paired with --rename-only).",
     )
 
     subparsers = parser.add_subparsers(dest="command")
