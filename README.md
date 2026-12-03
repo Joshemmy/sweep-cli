@@ -85,11 +85,12 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 
 ## Smart Sorting
 
-Sweep evaluates eligible loose files in three ordered stages:
+Sweep evaluates eligible loose files in four ordered stages:
 
-1. **Title rules (`title_rules`):** Keywords in `rules.json` are matched first against filename stems using word-boundary patterns, routing matching files into named buckets (such as `Receipts`, `Presentations`, `Transcripts`, or `Diagrams`) before extension checks run.
-2. **Auto-discovered file groups (in Guided sort, option `1`):** Inspects only eligible `planned` filenames (never skipped files or file contents), strips noise words (stopwords, media tags, versions, months, short titles, and standalone numbers), and surfaces non-overlapping 1- or 2-token groups of 3 or more files within the same target folder. Approved groups apply to the current run and can optionally be saved to `rules.json`.
-3. **Extension rules (`rules`):** Remaining files are sorted in order into `Documents`, `Images`, `Video`, `Audio`, `Archives`, `Installers`, or `Other` (`*`).
+1. **Title rules (`title_rules`):** Keywords in `rules.json` are matched first against filename stems using word-boundary patterns, routing matching files into named buckets (such as `Receipts`, `Presentations`, `Transcripts`, or `Diagrams`) before other checks run.
+2. **Existing-folder matching:** Scans safe top-level subfolders in the target folder (ignoring hidden/dot folders, system folders, generic fallback categories from `rules.json`, project-marker folders, and short or vague names such as `new`, `work`, `misc`, `temp`, `files`, `folder`, `stuff`, `final`). A loose file matches an existing folder only when all meaningful tokens of that folder appear in the filename stem, picking the unique most-specific match (leaving ties unmatched) while preserving the existing folder's exact on-disk name.
+3. **Auto-discovered file groups (in Guided sort, option `1`):** Inspects remaining eligible `planned` filenames (never skipped files, title-rule matches, existing-folder matches, or file contents), strips noise words (stopwords, media tags, versions, months, short titles, and standalone numbers), and surfaces non-overlapping 1- or 2-token groups of 3 or more files within the same target folder. Approved groups apply to the current run and can optionally be saved to `rules.json`.
+4. **Extension rules (`rules`):** Remaining files are sorted in order into `Documents`, `Images`, `Video`, `Audio`, `Archives`, `Installers`, or `Other` (`*`).
 
 ## Built-in Safety Guards
 

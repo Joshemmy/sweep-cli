@@ -600,7 +600,6 @@ class TestSweepV1(unittest.TestCase):
         self.assertEqual(clusters, [])
 
     def test_cluster_approval_collision_recalculation_and_wal_undo(self) -> None:
-        existing = _make_old(self.target / "Orion" / "orion_spec.pdf", content=b"existing")
         f1 = _make_old(self.target / "orion_spec.pdf", content=b"new-spec")
         f2 = _make_old(self.target / "orion_budget.xlsx", content=b"budget")
         f3 = _make_old(self.target / "orion_plan.txt", content=b"plan")
@@ -609,6 +608,8 @@ class TestSweepV1(unittest.TestCase):
         clusters = clustering.discover_clusters(items)
         self.assertEqual([c.label for c in clusters], ["Orion"])
 
+        # Simulate an existing file appearing in the destination cluster folder before apply.
+        existing = _make_old(self.target / "Orion" / "orion_spec.pdf", content=b"existing")
         clustering.apply_clusters_to_plan(items, clusters, sweep.resolve_collision)
         by_src = {Path(item["source"]).name: item for item in items}
         self.assertEqual(by_src["orion_spec.pdf"]["rule"], "Cluster: Orion")
@@ -654,15 +655,22 @@ class TestSweepV1(unittest.TestCase):
         self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_two.docx").exists())
         self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_three.txt").exists())
 
-        # Undo, then test pressing Enter to skip groups (preview shows Ext rules, cancel with 'n'),
+        # Undo Part A, then in a fresh target without an existing 'Cobalt Atlas' folder,
+        # test pressing Enter to skip groups (preview shows Ext rules, cancel with 'n'),
         # followed by selecting group 1 and saving it permanently to sandbox rules.json.
         sweep.undo_run(self.log_dir)
+        self.assertTrue(f1.exists() and f2.exists() and f3.exists())
+
+        part_b_dir = self.root / "PartB"
+        _make_old(part_b_dir / "cobalt_atlas_one.pdf", content=b"1")
+        _make_old(part_b_dir / "cobalt_atlas_two.docx", content=b"2")
+        _make_old(part_b_dir / "cobalt_atlas_three.txt", content=b"3")
         out_b = io.StringIO()
         with (
             mock.patch("builtins.input", side_effect=iter(["1", "", "n", "1", "1", "yes", "n", "6"])),
             contextlib.redirect_stdout(out_b),
         ):
-            code_b = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
+            code_b = sweep.run_interactive([part_b_dir], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
 
         self.assertEqual(code_b, 0)
         self.assertIn("Ext: Documents", out_b.getvalue())
@@ -672,11 +680,10 @@ class TestSweepV1(unittest.TestCase):
             any(r["bucket"] == "Cobalt Atlas" and r["keywords"] == ["cobalt atlas"] for r in saved_data["title_rules"])
         )
         # Verify saved multi-word title_rule matches future hyphen/underscore variants.
-        _make_old(self.target / "cobalt-atlas-four.pdf")
-        new_items, _ = sweep.build_plan([self.target], sweep.load_rules(sandbox_rules), allow_temp_sandbox=True)
+        _make_old(part_b_dir / "cobalt-atlas-four.pdf")
+        new_items, _ = sweep.build_plan([part_b_dir], sweep.load_rules(sandbox_rules), allow_temp_sandbox=True)
         by_name = {Path(i["source"]).name: i for i in new_items}
         self.assertEqual(by_name["cobalt-atlas-four.pdf"]["rule"], "Title: Cobalt Atlas")
-        self.assertTrue(f1.exists() and f2.exists() and f3.exists())
 
     def test_interactive_helpers_handle_eof_cleanly(self) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -1130,6 +1137,125 @@ class TestSweepV1(unittest.TestCase):
         self.assertFalse(s1.exists())
         # s2 was in dir_two which was not included in the 'b' run.
         self.assertTrue(s2.is_dir())
+
+    def test_existing_folder_matching_priority_guards_ties_and_undo(self) -> None:
+        # Eligible pre-existing subfolders (exact on-disk casing preserved).
+        chama_dir = self.target / "chama-report"
+        chama_dir.mkdir()
+        chama_root = self.target / "chama"
+        chama_root.mkdir()
+        mixed_dir = self.target / "Atlas Docs"
+        mixed_dir.mkdir()
+        alpha_dir = self.target / "alpha-zone"
+        alpha_dir.mkdir()
+        beta_dir = self.target / "beta-zone"
+        beta_dir.mkdir()
+
+        # Ignored folders: generic category, dot folder, project markers, and short/vague names.
+        (self.target / "Documents").mkdir()
+        (self.target / ".hidden-project").mkdir()
+        git_proj = self.target / "git-widget"
+        git_proj.mkdir()
+        (git_proj / ".git").mkdir()
+        py_proj = self.target / "python-widget"
+        py_proj.mkdir()
+        (py_proj / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+        for vague in ("new", "ab", "work", "misc", "temp", "files", "folder", "stuff", "final"):
+            (self.target / vague).mkdir()
+
+        # 1. Single loose file matches most-specific existing folder ("chama-report" beats "chama").
+        f_chama = _make_old(self.target / "chama-report-december.pdf", content=b"chama")
+        # 2. Title rule takes priority over existing-folder match ("Receipts" beats "chama-report").
+        f_receipt = _make_old(self.target / "chama_report_receipt.pdf", content=b"receipt")
+        # 3. Ignored folders ("Documents", ".hidden-project", "git-widget", "python-widget", "new", "ab")
+        #    must NOT capture files; they fall through to extension fallback.
+        f_docs = _make_old(self.target / "documents_outline.png", content=b"doc-img")
+        f_hidden = _make_old(self.target / "hidden_project_notes.txt", content=b"hidden")
+        f_git = _make_old(self.target / "git_widget_notes.txt", content=b"git")
+        f_py = _make_old(self.target / "python_widget_notes.txt", content=b"py")
+        f_vague = _make_old(self.target / "ab_work_misc_stuff_notes.txt", content=b"vague")
+        # 4. Ambiguous tie between "alpha-zone" (2 tokens) and "beta-zone" (2 tokens) stays unmatched.
+        f_tie = _make_old(self.target / "alpha_zone_beta_zone_summary.txt", content=b"tie")
+        # 5. Direct helper check for match_existing_folders.
+        direct_matches = clustering.match_existing_folders(
+            self.target,
+            ["chama-report-december.pdf", "alpha_zone_beta_zone_summary.txt", "ab_notes.txt"],
+        )
+        self.assertEqual(direct_matches, {"chama-report-december.pdf": "chama-report"})
+
+        # Build plan without kebab-case: check reasons, priorities, and clustering isolation.
+        items, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True, kebab_case=False)
+        by_name = {Path(i["source"]).name: i for i in items}
+        self.assertEqual(by_name["chama-report-december.pdf"]["category"], "chama-report")
+        self.assertEqual(by_name["chama-report-december.pdf"]["rule"], "Existing folder: chama-report")
+        self.assertEqual(by_name["chama-report-december.pdf"]["reason"], "existing folder: chama-report")
+
+        self.assertEqual(by_name["chama_report_receipt.pdf"]["category"], "Receipts")
+        self.assertEqual(by_name["chama_report_receipt.pdf"]["rule"], "Title: Receipts")
+
+        self.assertEqual(by_name["documents_outline.png"]["category"], "Images")
+        self.assertEqual(by_name["hidden_project_notes.txt"]["category"], "Documents")
+        self.assertEqual(by_name["git_widget_notes.txt"]["category"], "Documents")
+        self.assertEqual(by_name["python_widget_notes.txt"]["category"], "Documents")
+        self.assertEqual(by_name["ab_work_misc_stuff_notes.txt"]["category"], "Documents")
+        self.assertEqual(by_name["alpha_zone_beta_zone_summary.txt"]["category"], "Documents")
+
+        # Existing-folder items must not be re-clustered by discover_clusters even with 3+ files.
+        _make_old(self.target / "chama-report-jan.pdf", content=b"jan")
+        _make_old(self.target / "chama-report-feb.pdf", content=b"feb")
+        items_three, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True)
+        clusters = clustering.discover_clusters(items_three)
+        self.assertEqual(clusters, [])
+
+        # Existing folder preserves exact mixed-case on-disk name with --kebab ON,
+        # normalises moved filename to kebab-case, resolves collisions, and undoes cleanly.
+        _make_old(mixed_dir / "atlas-docs-notes.txt", content=b"existing-atlas")
+        f_atlas = _make_old(self.target / "Atlas_Docs Notes!.TXT", content=b"incoming-atlas")
+
+        dry_buf = io.StringIO()
+        with contextlib.redirect_stdout(dry_buf):
+            dry_code = sweep.main([
+                "--kebab",
+                "--target", str(self.target),
+                "--rules", str(DEFAULT_RULES_PATH),
+                "--log-dir", str(self.log_dir),
+            ])
+        self.assertEqual(dry_code, 0)
+        self.assertIn("Existing folder: chama-report", dry_buf.getvalue())
+        self.assertIn("Existing folder: Atlas Docs", dry_buf.getvalue())
+        self.assertTrue(f_chama.exists() and f_atlas.exists())
+
+        apply_code = sweep.main([
+            "--apply", "--kebab",
+            "--target", str(self.target),
+            "--rules", str(DEFAULT_RULES_PATH),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+        # "Atlas Docs" exact on-disk name is preserved (not converted to "atlas-docs"),
+        # while the moved file is kebab-cased and collision-numbered.
+        self.assertIn("Atlas Docs", [p.name for p in self.target.iterdir()])
+        self.assertEqual((mixed_dir / "atlas-docs-notes.txt").read_bytes(), b"existing-atlas")
+        self.assertEqual((mixed_dir / "atlas-docs-notes (1).txt").read_bytes(), b"incoming-atlas")
+        self.assertEqual((chama_dir / "chama-report-december.pdf").read_bytes(), b"chama")
+        self.assertEqual((self.target / "receipts" / "chama-report-receipt.pdf").read_bytes(), b"receipt")
+        self.assertFalse(f_chama.exists())
+        self.assertFalse(f_receipt.exists())
+        self.assertFalse(f_atlas.exists())
+
+        # Full WAL undo restores all files cleanly.
+        undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertEqual(f_chama.read_bytes(), b"chama")
+        self.assertEqual(f_receipt.read_bytes(), b"receipt")
+        self.assertEqual(f_docs.read_bytes(), b"doc-img")
+        self.assertEqual(f_hidden.read_bytes(), b"hidden")
+        self.assertEqual(f_git.read_bytes(), b"git")
+        self.assertEqual(f_py.read_bytes(), b"py")
+        self.assertEqual(f_vague.read_bytes(), b"vague")
+        self.assertEqual(f_tie.read_bytes(), b"tie")
+        self.assertEqual(f_atlas.read_bytes(), b"incoming-atlas")
+        self.assertEqual((mixed_dir / "atlas-docs-notes.txt").read_bytes(), b"existing-atlas")
 
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")

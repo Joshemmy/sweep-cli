@@ -19,8 +19,13 @@ import uuid
 
 from clustering import (
     CandidateCluster,
+    FOLDER_PROJECT_MARKERS,
+    PROJECT_MARKER_EXTS,
     apply_clusters_to_plan,
+    build_existing_folder_index,
+    detect_folder_project_marker,
     discover_clusters,
+    match_existing_folder,
     normalise_kebab_filename,
     normalise_kebab_folder_name,
     normalise_kebab_stem,
@@ -31,10 +36,6 @@ SHORTCUT_EXTENSIONS = frozenset({".lnk", ".url", ".ini"})
 EXCLUDED_EXTENSIONS = SHORTCUT_EXTENSIONS | frozenset({".rdp", ".key", ".pem"})
 PARTIAL_EXTENSIONS = frozenset({".crdownload", ".part", ".tmp", ".opdownload"})
 PROJECT_MARKER_FILES = frozenset({"pyproject.toml", "package.json"})
-PROJECT_MARKER_EXTS = frozenset({".blend", ".aep", ".prproj"})
-FOLDER_PROJECT_MARKERS = frozenset({
-    ".git", "package.json", "pyproject.toml", "requirements.txt", ".venv", "venv",
-})
 MIN_AGE_SECONDS = 24 * 60 * 60
 
 FILE_ATTRIBUTE_OFFLINE = 0x00001000
@@ -175,21 +176,6 @@ def detect_project_marker(target: Path) -> str | None:
     return None
 
 
-def detect_folder_project_marker(folder: Path) -> tuple[str | None, str | None]:
-    """Inspect folder for project markers; return (marker_name, error_reason)."""
-    try:
-        entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
-    except OSError as exc:
-        return None, f"Unable to inspect folder: {exc}"
-    for entry in entries:
-        lower = entry.name.lower()
-        if lower in FOLDER_PROJECT_MARKERS:
-            return entry.name, None
-        if entry.is_file(follow_symlinks=False) and Path(lower).suffix in PROJECT_MARKER_EXTS:
-            return entry.name, None
-    return None, None
-
-
 @dataclass(frozen=True)
 class RuleSet:
     """Ordered title-keyword and file-extension rules."""
@@ -239,22 +225,42 @@ def load_rules(rules_path: Path) -> RuleSet:
     return RuleSet(title_rules=title_rules, ext_rules=ext_rules)
 
 
-def match_rule(path: Path, rules: RuleSet | list[tuple[str, list[str]]]) -> tuple[str | None, str]:
-    """Return (destination_folder, rule_label) evaluating title rules before extensions."""
+def match_title_rule(path: Path, rules: RuleSet | list[tuple[str, list[str]]]) -> tuple[str | None, str]:
+    """Evaluate custom title_rules and return (bucket, rule_label) or (None, '-')."""
     if isinstance(rules, RuleSet):
         stem = path.stem
         for bucket, patterns in rules.title_rules:
             if any(pat.search(stem) for pat in patterns):
                 return bucket, f"Title: {bucket}"
-        ext_rules = rules.ext_rules
-    else:
-        ext_rules = rules
+    return None, "-"
 
+
+def match_ext_rule(path: Path, rules: RuleSet | list[tuple[str, list[str]]]) -> tuple[str | None, str]:
+    """Evaluate extension fallback rules and return (category, rule_label) or (None, '-')."""
+    ext_rules = rules.ext_rules if isinstance(rules, RuleSet) else rules
     suffix = path.suffix.lower()
     for category, extensions in ext_rules:
         if "*" in extensions or (suffix and suffix in extensions):
             return category, f"Ext: {category}"
     return None, "-"
+
+
+def match_rule(path: Path, rules: RuleSet | list[tuple[str, list[str]]]) -> tuple[str | None, str]:
+    """Return (destination_folder, rule_label) evaluating title rules before extensions."""
+    bucket, label = match_title_rule(path, rules)
+    if bucket is not None:
+        return bucket, label
+    return match_ext_rule(path, rules)
+
+
+def _ignored_fallback_categories(rules: RuleSet | list[tuple[str, list[str]]]) -> set[str]:
+    """Return case-folded generic fallback category names from rules."""
+    ext_rules = rules.ext_rules if isinstance(rules, RuleSet) else rules
+    ignored: set[str] = set()
+    for category, _ in ext_rules:
+        ignored.add(category.casefold())
+        ignored.add(normalise_kebab_folder_name(category).casefold())
+    return ignored
 
 
 def resolve_collision(
@@ -327,6 +333,30 @@ def _check_file_safety(
     return None
 
 
+def _build_category_move(
+    src: Path,
+    target: Path,
+    category: str,
+    rule_label: str,
+    dest_name: str,
+    reserved: set[str],
+    canonical_folders: dict[tuple[str, str], str] | None,
+    kebab_case: bool,
+) -> dict:
+    """Build a planned category-folder move record with collision resolution."""
+    if kebab_case:
+        category = normalise_kebab_folder_name(category)
+    if canonical_folders is not None:
+        folder_key = (_collision_key(target), category.casefold())
+        category = canonical_folders.setdefault(folder_key, category)
+    planned_dest = resolve_collision(target / category / dest_name, reserved)
+    return {
+        "source": str(src), "destination": str(planned_dest),
+        "category": category, "rule": rule_label, "status": "planned",
+        "reason": "", "entry_type": "file",
+    }
+
+
 def _evaluate_entry(
     entry: os.DirEntry[str],
     target: Path,
@@ -337,6 +367,7 @@ def _evaluate_entry(
     allow_temp_subdir: bool,
     canonical_folders: dict[tuple[str, str], str] | None = None,
     kebab_case: bool = False,
+    existing_folders: list[tuple[str, frozenset[str]]] | None = None,
 ) -> dict | None:
     """Evaluate one top-level entry and return a plan record, or None for folders."""
     if entry.is_dir(follow_symlinks=False):
@@ -346,24 +377,34 @@ def _evaluate_entry(
         return skip_rec
 
     src = Path(entry.path)
-    category, rule_label = match_rule(src, rules)
+    dest_name = normalise_kebab_filename(src.name) if kebab_case else src.name
+
+    # Layer 1: Custom title_rules from rules.json.
+    category, rule_label = match_title_rule(src, rules)
+    if category is not None:
+        return _build_category_move(
+            src, target, category, rule_label, dest_name, reserved, canonical_folders, kebab_case
+        )
+
+    # Layer 2: Existing-folder matching (preserving exact on-disk folder name).
+    if existing_folders:
+        matched_folder = match_existing_folder(src.stem, existing_folders)
+        if matched_folder is not None:
+            planned_dest = resolve_collision(target / matched_folder / dest_name, reserved)
+            return {
+                "source": str(src), "destination": str(planned_dest),
+                "category": matched_folder, "rule": f"Existing folder: {matched_folder}",
+                "status": "planned", "reason": f"existing folder: {matched_folder}",
+                "entry_type": "file",
+            }
+
+    # Layer 4 (Layer 3 clustering runs over these fallback items in guided sort).
+    category, rule_label = match_ext_rule(src, rules)
     if category is None:
         return _skip_record(src, "No matching rule")
-
-    if kebab_case:
-        category = normalise_kebab_folder_name(category)
-
-    if canonical_folders is not None:
-        folder_key = (_collision_key(target), category.casefold())
-        category = canonical_folders.setdefault(folder_key, category)
-
-    dest_name = normalise_kebab_filename(src.name) if kebab_case else src.name
-    planned_dest = resolve_collision(target / category / dest_name, reserved)
-    return {
-        "source": str(src), "destination": str(planned_dest),
-        "category": category, "rule": rule_label, "status": "planned",
-        "reason": "", "entry_type": "file",
-    }
+    return _build_category_move(
+        src, target, category, rule_label, dest_name, reserved, canonical_folders, kebab_case
+    )
 
 
 def _evaluate_rename_file(
@@ -495,6 +536,15 @@ def build_plan(
             continue
 
         marker = detect_project_marker(target)
+        existing_folders = (
+            []
+            if marker is not None
+            else build_existing_folder_index(
+                target,
+                ignored_categories=_ignored_fallback_categories(rules),
+                is_system_path_fn=lambda p: is_system_path(p, allow_temp_subdir=allow_temp_sandbox),
+            )
+        )
         try:
             entries = sorted(os.scandir(target), key=lambda e: e.name.lower())
         except OSError as exc:
@@ -503,7 +553,8 @@ def build_plan(
         for entry in entries:
             rec = _evaluate_entry(
                 entry, target, rules, current_ts, reserved,
-                marker, allow_temp_sandbox, canonical_folders, kebab_case=kebab_case,
+                marker, allow_temp_sandbox, canonical_folders,
+                kebab_case=kebab_case, existing_folders=existing_folders,
             )
             if rec is not None:
                 items.append(rec)

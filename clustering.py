@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from typing import Callable
+from typing import Callable, Collection
 
 WINDOWS_RESERVED_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -50,6 +50,18 @@ NOISE_TOKENS = (
     | GENERIC_DOC_CAPTURE_TOKENS
     | MONTH_AND_TITLE_TOKENS
 )
+FOLDER_NOISE_TOKENS = frozenset({"work", "misc", "folder", "folders", "stuff"})
+FOLDER_PROJECT_MARKERS = frozenset({
+    ".git", "package.json", "pyproject.toml", "requirements.txt", ".venv", "venv",
+})
+PROJECT_MARKER_EXTS = frozenset({".blend", ".aep", ".prproj"})
+DEFAULT_FALLBACK_CATEGORIES = frozenset({
+    "documents", "images", "video", "audio", "archives", "installers", "other",
+})
+_SYSTEM_FOLDER_NAMES = frozenset({
+    "$recycle.bin", "system volume information", "appdata", "windows",
+    "program files", "program files (x86)",
+})
 
 _EPISODE_RE = re.compile(r"^s\d{2}e\d{2}$", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^v\d+$", re.IGNORECASE)
@@ -129,6 +141,111 @@ def tokenise_stem(stem: str) -> list[str]:
     return [tok.lower() for tok in raw_tokens if not is_noise_token(tok)]
 
 
+def detect_folder_project_marker(folder: Path) -> tuple[str | None, str | None]:
+    """Inspect folder for project markers; return (marker_name, error_reason)."""
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
+    except OSError as exc:
+        return None, f"Unable to inspect folder: {exc}"
+    for entry in entries:
+        lower = entry.name.lower()
+        if lower in FOLDER_PROJECT_MARKERS:
+            return entry.name, None
+        if entry.is_file(follow_symlinks=False) and Path(lower).suffix in PROJECT_MARKER_EXTS:
+            return entry.name, None
+    return None, None
+
+
+def tokenise_folder_name(name: str) -> frozenset[str]:
+    """Tokenise an existing folder name, dropping noise and vague folder tokens."""
+    tokens = [tok for tok in tokenise_stem(name) if tok not in FOLDER_NOISE_TOKENS]
+    unique = frozenset(tokens)
+    if not unique:
+        return frozenset()
+    if len(unique) == 1 and len(next(iter(unique))) < 3:
+        return frozenset()
+    return unique
+
+
+def build_existing_folder_index(
+    target: Path,
+    ignored_categories: Collection[str] | None = None,
+    is_system_path_fn: Callable[[Path], bool] | None = None,
+) -> list[tuple[str, frozenset[str]]]:
+    """Scan target for safe, non-generic top-level subfolders eligible for matching."""
+    ignored_set = (
+        {str(cat).casefold() for cat in ignored_categories}
+        if ignored_categories is not None
+        else set(DEFAULT_FALLBACK_CATEGORIES)
+    )
+    try:
+        entries = sorted(os.scandir(target), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+
+    candidates: list[tuple[str, frozenset[str]]] = []
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False) or entry.is_symlink():
+            continue
+        name = entry.name
+        lower = name.lower()
+        if name.startswith(".") or name.startswith("~$"):
+            continue
+        if lower in _SYSTEM_FOLDER_NAMES or lower in {".venv", "venv"}:
+            continue
+        sub_path = Path(entry.path)
+        if is_system_path_fn is not None and is_system_path_fn(sub_path):
+            continue
+        if name.casefold() in ignored_set:
+            continue
+        marker, inspect_err = detect_folder_project_marker(sub_path)
+        if marker is not None or inspect_err is not None:
+            continue
+        folder_tokens = tokenise_folder_name(name)
+        if not folder_tokens:
+            continue
+        candidates.append((name, folder_tokens))
+    return candidates
+
+
+def match_existing_folder(
+    file_stem: str,
+    candidates: list[tuple[str, frozenset[str]]],
+) -> str | None:
+    """Return the unique most-specific matching folder name, or None on miss or tie."""
+    if not candidates:
+        return None
+    file_tokens = set(tokenise_stem(file_stem))
+    if not file_tokens:
+        return None
+    matches = [(name, toks) for name, toks in candidates if toks.issubset(file_tokens)]
+    if not matches:
+        return None
+    best_count = max(len(toks) for _, toks in matches)
+    winners = [name for name, toks in matches if len(toks) == best_count]
+    return winners[0] if len(winners) == 1 else None
+
+
+def match_existing_folders(
+    target: Path,
+    filenames: Collection[str],
+    ignored_categories: Collection[str] | None = None,
+    is_system_path_fn: Callable[[Path], bool] | None = None,
+) -> dict[str, str]:
+    """Map eligible filenames in target to unique matching pre-existing subfolders."""
+    candidates = build_existing_folder_index(
+        target, ignored_categories=ignored_categories, is_system_path_fn=is_system_path_fn
+    )
+    if not candidates:
+        return {}
+    matched: dict[str, str] = {}
+    for filename in filenames:
+        folder_name = match_existing_folder(Path(filename).stem, candidates)
+        if folder_name is not None:
+            matched[filename] = folder_name
+    return matched
+
+
 def _format_cluster_label(tokens: tuple[str, ...], kebab_case: bool = False) -> str:
     """Format cluster tokens into Title Case, or kebab-case when enabled."""
     title_label = " ".join(tok.upper() if len(tok) <= 2 else tok.capitalize() for tok in tokens)
@@ -137,18 +254,21 @@ def _format_cluster_label(tokens: tuple[str, ...], kebab_case: bool = False) -> 
     return title_label
 
 
+_PROTECTED_RULE_PREFIXES = ("Title: ", "Existing folder: ")
+
+
 def discover_clusters(
     items: list[dict],
     min_files: int = 3,
     max_samples: int = 3,
     kebab_case: bool = False,
 ) -> list[CandidateCluster]:
-    """Discover per-target 1- or 2-token clusters from planned items only."""
+    """Discover per-target 1- or 2-token clusters from planned fallback items only."""
     by_target: dict[str, tuple[Path, list[tuple[int, str, list[str]]]]] = {}
     for idx, item in enumerate(items):
         if item.get("status") != "planned":
             continue
-        if str(item.get("rule", "")).startswith("Title: "):
+        if str(item.get("rule", "")).startswith(_PROTECTED_RULE_PREFIXES):
             continue
         src = Path(item["source"])
         tokens = tokenise_stem(src.stem)
@@ -224,7 +344,7 @@ def apply_clusters_to_plan(
             item = items[idx]
             if item.get("status") != "planned":
                 continue
-            if str(item.get("rule", "")).startswith("Title: "):
+            if str(item.get("rule", "")).startswith(_PROTECTED_RULE_PREFIXES):
                 continue
             if os.path.normcase(str(Path(item["source"]).parent)).casefold() != c_tkey:
                 continue
@@ -244,7 +364,8 @@ def apply_clusters_to_plan(
         target = src.parent
         t_key = os.path.normcase(str(target)).casefold()
         raw_cat = str(item.get("category") or "Other")
-        if kebab_case:
+        is_existing_folder = str(item.get("rule", "")).startswith("Existing folder: ")
+        if kebab_case and not is_existing_folder:
             raw_cat = normalise_kebab_folder_name(raw_cat)
         folder_key = (t_key, raw_cat.casefold())
         canonical_cat = canonical_folders.setdefault(folder_key, raw_cat)
