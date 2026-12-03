@@ -40,7 +40,7 @@ sweep --target "%USERPROFILE%\Downloads"
 # Apply planned moves across default targets (Downloads, Desktop, Documents)
 sweep --apply
 
-# Preview or apply with opt-in kebab-case filename normalisation
+# Preview or apply with opt-in kebab-case filename and folder normalisation
 sweep --kebab --target "%USERPROFILE%\Downloads"
 sweep --kebab --apply
 
@@ -74,7 +74,7 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 | Command / Flag | Description | Default |
 |---|---|---|
 | `--apply` | Execute planned moves or renames | Dry-run only |
-| `--kebab` | Normalise destination filenames to lowercase kebab-case when sorting | Off (preserve original names) |
+| `--kebab` | Normalise destination filenames and auto-created category/cluster folders to lowercase kebab-case when sorting | Off (preserve original names and Title Case folders) |
 | `--rename-only` | Rename eligible loose files in place to lowercase kebab-case without moving into category folders | Off (sort into folders) |
 | `--rename-folders` | Opt-in: rename safe top-level subfolders inside target folders to lowercase kebab-case | Off (never rename folders) |
 | `--target <path>` | Target folder to scan (repeatable) | `Downloads`, `Desktop`, `Documents` |

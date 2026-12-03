@@ -103,6 +103,12 @@ def normalise_kebab_filename(filename: str) -> str:
     return f"{stem}{path.suffix.lower()}"
 
 
+def normalise_kebab_folder_name(name: str) -> str:
+    """Normalise a folder name to kebab-case, or keep original if empty or reserved."""
+    stem = normalise_kebab_stem(name)
+    return stem if stem else name
+
+
 def is_noise_token(token: str) -> bool:
     """Return True if a lowercase token is generic noise, numeric, or a tag."""
     low = token.lower()
@@ -123,15 +129,19 @@ def tokenise_stem(stem: str) -> list[str]:
     return [tok.lower() for tok in raw_tokens if not is_noise_token(tok)]
 
 
-def _format_cluster_label(tokens: tuple[str, ...]) -> str:
-    """Format cluster tokens into a Title Case folder label."""
-    return " ".join(tok.upper() if len(tok) <= 2 else tok.capitalize() for tok in tokens)
+def _format_cluster_label(tokens: tuple[str, ...], kebab_case: bool = False) -> str:
+    """Format cluster tokens into Title Case, or kebab-case when enabled."""
+    title_label = " ".join(tok.upper() if len(tok) <= 2 else tok.capitalize() for tok in tokens)
+    if kebab_case:
+        return normalise_kebab_folder_name(title_label)
+    return title_label
 
 
 def discover_clusters(
     items: list[dict],
     min_files: int = 3,
     max_samples: int = 3,
+    kebab_case: bool = False,
 ) -> list[CandidateCluster]:
     """Discover per-target 1- or 2-token clusters from planned items only."""
     by_target: dict[str, tuple[Path, list[tuple[int, str, list[str]]]]] = {}
@@ -174,7 +184,7 @@ def discover_clusters(
             remaining = [(idx, name) for idx, name in group if idx not in claimed_indices]
             if len(remaining) < min_files:
                 continue
-            label = _format_cluster_label(kw_tuple)
+            label = _format_cluster_label(kw_tuple, kebab_case=kebab_case)
             try:
                 validate_folder_name(label, "cluster")
             except ValueError:
@@ -221,8 +231,9 @@ def apply_clusters_to_plan(
             assigned[idx] = cluster
 
     for idx, cluster in assigned.items():
-        items[idx]["category"] = cluster.label
-        items[idx]["rule"] = f"Cluster: {cluster.label}"
+        folder_label = normalise_kebab_folder_name(cluster.label) if kebab_case else cluster.label
+        items[idx]["category"] = folder_label
+        items[idx]["rule"] = f"Cluster: {folder_label}"
 
     canonical_folders: dict[tuple[str, str], str] = {}
     reserved: set[str] = set()
@@ -233,6 +244,8 @@ def apply_clusters_to_plan(
         target = src.parent
         t_key = os.path.normcase(str(target)).casefold()
         raw_cat = str(item.get("category") or "Other")
+        if kebab_case:
+            raw_cat = normalise_kebab_folder_name(raw_cat)
         folder_key = (t_key, raw_cat.casefold())
         canonical_cat = canonical_folders.setdefault(folder_key, raw_cat)
         item["category"] = canonical_cat

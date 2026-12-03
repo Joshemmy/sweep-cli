@@ -22,6 +22,7 @@ from clustering import (
     apply_clusters_to_plan,
     discover_clusters,
     normalise_kebab_filename,
+    normalise_kebab_folder_name,
     normalise_kebab_stem,
     validate_folder_name,
 )
@@ -348,6 +349,9 @@ def _evaluate_entry(
     category, rule_label = match_rule(src, rules)
     if category is None:
         return _skip_record(src, "No matching rule")
+
+    if kebab_case:
+        category = normalise_kebab_folder_name(category)
 
     if canonical_folders is not None:
         folder_key = (_collision_key(target), category.casefold())
@@ -1202,7 +1206,7 @@ def run_interactive(
         items, notices = build_plan(
             current_targets, rules, allow_temp_sandbox=allow_temp, kebab_case=kebab_enabled
         )
-        discovered = discover_clusters(items)
+        discovered = discover_clusters(items, kebab_case=kebab_enabled)
 
         _print_interactive_header(
             current_targets, items, notices,
@@ -1244,7 +1248,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--kebab",
         action="store_true",
-        help="Normalise destination filenames to lowercase kebab-case (opt-in).",
+        help="Normalise destination filenames and auto-created category folders to lowercase kebab-case (opt-in).",
     )
     parser.add_argument(
         "--rename-only",

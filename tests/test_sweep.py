@@ -748,13 +748,13 @@ class TestSweepV1(unittest.TestCase):
         _make_old(cluster_dir / "Orion Notes_2026.TXT", content=b"c3")
 
         c_items, _ = sweep.build_plan([cluster_dir], self.rules, allow_temp_sandbox=True, kebab_case=True)
-        clusters = clustering.discover_clusters(c_items)
-        self.assertEqual([c.label for c in clusters], ["Orion"])
+        clusters = clustering.discover_clusters(c_items, kebab_case=True)
+        self.assertEqual([c.label for c in clusters], ["orion"])
         clustering.apply_clusters_to_plan(c_items, clusters, sweep.resolve_collision, kebab_case=True)
         c_dests = sorted(Path(i["destination"]).relative_to(cluster_dir).as_posix() for i in c_items)
         self.assertEqual(
             c_dests,
-            ["Orion/orion-notes-2026.txt", "Orion/orion-spec (1).pdf", "Orion/orion-spec.pdf"],
+            ["orion/orion-notes-2026.txt", "orion/orion-spec (1).pdf", "orion/orion-spec.pdf"],
         )
 
     def test_kebab_case_cli_apply_and_full_wal_undo(self) -> None:
@@ -770,8 +770,9 @@ class TestSweepV1(unittest.TestCase):
         self.assertEqual(apply_code, 0)
         self.assertFalse(inv.exists())
         self.assertFalse(pic.exists())
-        self.assertEqual((self.target / "Receipts" / "my-invoice-2026.pdf").read_bytes(), b"invoice-bytes")
-        self.assertEqual((self.target / "Images" / "holiday-photo-01.jpg").read_bytes(), b"photo-bytes")
+        self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["images", "receipts"])
+        self.assertEqual((self.target / "receipts" / "my-invoice-2026.pdf").read_bytes(), b"invoice-bytes")
+        self.assertEqual((self.target / "images" / "holiday-photo-01.jpg").read_bytes(), b"photo-bytes")
 
         undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
         self.assertEqual(undo_code, 0)
@@ -798,7 +799,90 @@ class TestSweepV1(unittest.TestCase):
         self.assertIn("3. Toggle kebab-case naming (currently ON)", text)
         self.assertIn("meeting-notes-2026.txt", text)
         self.assertFalse(src.exists())
-        self.assertEqual((self.target / "Documents" / "meeting-notes-2026.txt").read_bytes(), b"notes")
+        self.assertEqual([p.name for p in self.target.iterdir()], ["documents"])
+        self.assertEqual((self.target / "documents" / "meeting-notes-2026.txt").read_bytes(), b"notes")
+
+    def test_kebab_case_category_and_cluster_folders_ntfs_reuse_and_fallbacks(self) -> None:
+        # 1. Default OFF keeps Title Case for category and cluster folders.
+        off_dir = self.root / "KebabOffBox"
+        for name in ("Chama_Report_Q1.pdf", "Chama_Report_Q2.pdf", "Chama_Report_Q3.pdf", "plain_note.txt"):
+            _make_old(off_dir / name, content=b"off")
+
+        off_items, _ = sweep.build_plan([off_dir], self.rules, allow_temp_sandbox=True, kebab_case=False)
+        off_clusters = clustering.discover_clusters(off_items, kebab_case=False)
+        self.assertEqual([c.label for c in off_clusters], ["Chama Report"])
+        clustering.apply_clusters_to_plan(off_items, off_clusters, sweep.resolve_collision, kebab_case=False)
+        off_cats = sorted({i["category"] for i in off_items})
+        self.assertEqual(off_cats, ["Chama Report", "Documents"])
+
+        # 2. Kebab-case ON formats both category and cluster folders in kebab-case,
+        #    even when apply_clusters_to_plan receives Title Case clusters.
+        on_dir = self.root / "KebabOnBox"
+        for name in ("Chama_Report_Q1.pdf", "Chama_Report_Q2.pdf", "Chama_Report_Q3.pdf", "Plain_Note.TXT"):
+            _make_old(on_dir / name, content=b"on")
+
+        on_items, _ = sweep.build_plan([on_dir], self.rules, allow_temp_sandbox=True, kebab_case=True)
+        on_clusters = clustering.discover_clusters(on_items, kebab_case=True)
+        self.assertEqual([c.label for c in on_clusters], ["chama-report"])
+        clustering.apply_clusters_to_plan(on_items, list(on_clusters), sweep.resolve_collision, kebab_case=True)
+        self.assertEqual(sorted({i["category"] for i in on_items}), ["chama-report", "documents"])
+
+        # Also verify apply_clusters_to_plan normalises Title Case CandidateCluster labels when kebab_case=True.
+        title_clusters = clustering.discover_clusters(on_items, kebab_case=False)
+        self.assertEqual([c.label for c in title_clusters], ["Chama Report"])
+        clustering.apply_clusters_to_plan(on_items, title_clusters, sweep.resolve_collision, kebab_case=True)
+        on_dests = sorted(Path(i["destination"]).relative_to(on_dir).as_posix() for i in on_items)
+        self.assertEqual(
+            on_dests,
+            [
+                "chama-report/chama-report-q1.pdf",
+                "chama-report/chama-report-q2.pdf",
+                "chama-report/chama-report-q3.pdf",
+                "documents/plain-note.txt",
+            ],
+        )
+        run_id, summary = sweep.apply_plan(on_items, [on_dir], DEFAULT_RULES_PATH, self.log_dir)
+        self.assertIsNotNone(run_id)
+        self.assertEqual(summary["committed"], 4)
+        self.assertEqual(sorted(p.name for p in on_dir.iterdir()), ["chama-report", "documents"])
+
+        # 3. Interactive mode with kebab-case ON shows and creates kebab-case cluster folder.
+        inter_dir = self.root / "KebabInteractiveBox"
+        for name in ("Chama Report One.pdf", "Chama Report Two.pdf", "Chama Report Three.pdf"):
+            _make_old(inter_dir / name, content=b"int")
+        inter_out = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["3", "1", "1", "n", "yes", "6"])),
+            contextlib.redirect_stdout(inter_out),
+        ):
+            code = sweep.run_interactive([inter_dir], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True)
+        self.assertEqual(code, 0)
+        self.assertIn("into 'chama-report'", inter_out.getvalue())
+        self.assertEqual([p.name for p in inter_dir.iterdir()], ["chama-report"])
+
+        # 4. Existing NTFS "Documents" folder is reused safely without collisions.
+        reuse_dir = self.root / "NtfsReuseBox"
+        existing_docs = reuse_dir / "Documents"
+        _make_old(existing_docs / "report.pdf", content=b"existing-doc")
+        incoming_doc = _make_old(reuse_dir / "Report.PDF", content=b"incoming-doc")
+        incoming_note = _make_old(reuse_dir / "My_Note.TXT", content=b"note-doc")
+        reuse_code = sweep.main([
+            "--apply", "--kebab",
+            "--target", str(reuse_dir),
+            "--rules", str(DEFAULT_RULES_PATH),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(reuse_code, 0)
+        self.assertFalse(incoming_doc.exists())
+        self.assertFalse(incoming_note.exists())
+        self.assertEqual([p.name for p in reuse_dir.iterdir()], ["Documents"])
+        self.assertEqual((existing_docs / "report.pdf").read_bytes(), b"existing-doc")
+        self.assertEqual((existing_docs / "report (1).pdf").read_bytes(), b"incoming-doc")
+        self.assertEqual((existing_docs / "my-note.txt").read_bytes(), b"note-doc")
+
+        # 5. Folder-name fallbacks preserve original when empty or Windows-reserved.
+        for fallback_name in ("---", "✓✓✓", "CON", "prn", "LPT1", "__aux__"):
+            self.assertEqual(clustering.normalise_kebab_folder_name(fallback_name), fallback_name)
 
     def test_default_rules_path_resolves_across_working_directories(self) -> None:
         _make_old(self.target / "acme_receipt.pdf")
