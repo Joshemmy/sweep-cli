@@ -14,48 +14,64 @@ Sweep tidies loose top-level files in your user folders without deleting or over
 ## Requirements
 
 * Windows 10 or Windows 11
-* Python 3.11 or newer (standard library only; no `pip install` required)
+* Python 3.11 or newer (zero third-party runtime dependencies)
+
+## Installation (Optional Global Launcher)
+
+You can run `python sweep.py` directly from the repository, or install the `sweep` command globally into your Python environment in editable mode:
+
+```powershell
+pip install -e .
+```
+
+Once installed, `sweep` works from any folder in Command Prompt or PowerShell while continuing to load `rules.json` from the repository directory.
 
 ## Quick Start
 
-Run commands from the repository root in PowerShell:
+Run `sweep` from any folder (or `python sweep.py` from the repository root):
 
 ```powershell
 # Launch the interactive menu (when run with no arguments in a terminal)
-python sweep.py
+sweep
 
 # Preview planned moves without modifying disk (dry-run)
-python sweep.py --target "$env:USERPROFILE\Downloads"
+sweep --target "%USERPROFILE%\Downloads"
 
 # Apply planned moves across default targets (Downloads, Desktop, Documents)
-python sweep.py --apply
+sweep --apply
+
+# Preview or apply with opt-in kebab-case filename normalisation
+sweep --kebab --target "%USERPROFILE%\Downloads"
+sweep --kebab --apply
 
 # Target specific folders (repeatable) and optionally override rules or log paths
-python sweep.py --target "$env:USERPROFILE\Downloads" --target "$env:USERPROFILE\Desktop" --rules rules.json --log-dir "$env:USERPROFILE\.sweep\logs" --apply
+sweep --target "%USERPROFILE%\Downloads" --target "%USERPROFILE%\Desktop" --rules rules.json --log-dir "%USERPROFILE%\.sweep\logs" --apply
 
 # Undo the most recent run, or reverse a specific run ID
-python sweep.py undo
-python sweep.py undo --run 20260101T120000Z_ab12cd34
+sweep undo
+sweep undo --run 20260101T120000Z_ab12cd34
 ```
 
 ### Interactive Mode
 
-Running `python sweep.py` with no arguments in an interactive terminal opens a numbered menu showing loose-file counts, file types, and any suggested file groups:
+Running `sweep` (or `python sweep.py`) with no arguments in an interactive terminal opens a numbered menu showing loose-file counts, file types, and any suggested file groups:
 
 1. Preview full move plan
 2. Apply move plan (requires typing `yes` to confirm)
 3. Undo a previous run
 4. Change target folder (`Downloads`, `Desktop`, `Documents`, all defaults, or a custom path)
 5. Review suggested file groups
-6. Exit
+6. Kebab-case renaming: OFF/ON (opt-in toggle; OFF by default)
+7. Exit
 
-Redirected or piped output (`python sweep.py > plan.txt`) automatically bypasses interactive mode and prints the read-only dry-run table.
+Redirected or piped output (`sweep > plan.txt`) automatically bypasses interactive mode and prints the read-only dry-run table.
 
 ### CLI Options
 
 | Command / Flag | Description | Default |
 |---|---|---|
 | `--apply` | Execute planned moves | Dry-run only |
+| `--kebab` | Normalise destination filenames to lowercase kebab-case | Off (preserve original names) |
 | `--target <path>` | Target folder to scan (repeatable) | `Downloads`, `Desktop`, `Documents` |
 | `--rules <path>` | Path to `rules.json` | `rules.json` alongside `sweep.py` |
 | `--log-dir <path>` | Directory for write-ahead undo logs | `%USERPROFILE%\.sweep\logs` |
@@ -106,6 +122,7 @@ file-ish/
 ├── PROJECT.md
 ├── README.md
 ├── clustering.py
+├── pyproject.toml
 ├── rules.json
 ├── sweep.py
 └── tests/

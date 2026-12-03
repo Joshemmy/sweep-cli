@@ -21,6 +21,8 @@ from clustering import (
     CandidateCluster,
     apply_clusters_to_plan,
     discover_clusters,
+    normalise_kebab_filename,
+    normalise_kebab_stem,
     validate_folder_name,
 )
 
@@ -260,6 +262,7 @@ def _evaluate_entry(
     project_marker: str | None,
     allow_temp_subdir: bool,
     canonical_folders: dict[tuple[str, str], str] | None = None,
+    kebab_case: bool = False,
 ) -> dict | None:
     """Evaluate one top-level entry and return a plan record, or None for folders."""
     if entry.is_dir(follow_symlinks=False):
@@ -301,7 +304,8 @@ def _evaluate_entry(
         folder_key = (_collision_key(target), category.casefold())
         category = canonical_folders.setdefault(folder_key, category)
 
-    planned_dest = resolve_collision(target / category / src.name, reserved)
+    dest_name = normalise_kebab_filename(src.name) if kebab_case else src.name
+    planned_dest = resolve_collision(target / category / dest_name, reserved)
     return {
         "source": str(src), "destination": str(planned_dest),
         "category": category, "rule": rule_label, "status": "planned", "reason": "",
@@ -313,6 +317,7 @@ def build_plan(
     rules: RuleSet | list[tuple[str, list[str]]],
     now_ts: float | None = None,
     allow_temp_sandbox: bool = False,
+    kebab_case: bool = False,
 ) -> tuple[list[dict], list[str]]:
     """Scan top-level files across targets and return plan items and notices."""
     current_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
@@ -339,7 +344,7 @@ def build_plan(
         for entry in entries:
             rec = _evaluate_entry(
                 entry, target, rules, current_ts, reserved,
-                marker, allow_temp_sandbox, canonical_folders,
+                marker, allow_temp_sandbox, canonical_folders, kebab_case=kebab_case,
             )
             if rec is not None:
                 items.append(rec)
@@ -520,10 +525,11 @@ def _print_interactive_header(
     notices: list[str],
     cluster_count: int = 0,
     approved_count: int = 0,
+    kebab_case: bool = False,
 ) -> None:
     """Display target folders, loose file breakdown, and numbered menu."""
     ext_counts, planned, skipped = _summarise_loose_files(items)
-    print("\n=== Sweep v2 Interactive Mode ===")
+    print("\n=== Sweep v3 Interactive Mode ===")
     print("Current target folder(s):")
     for target in targets:
         resolved = target.resolve(strict=False)
@@ -536,13 +542,15 @@ def _print_interactive_header(
     print(f"File types: {breakdown}")
     if cluster_count:
         print(f"Suggested file groups: {cluster_count} found ({approved_count} selected for this run)")
+    kebab_state = "ON" if kebab_case else "OFF"
     print("\nChoose an option:")
     print("  1. Preview full move plan")
     print("  2. Apply move plan")
     print("  3. Undo a previous run")
     print("  4. Change target folder")
     print("  5. Review suggested file groups")
-    print("  6. Exit")
+    print(f"  6. Kebab-case renaming: {kebab_state}")
+    print("  7. Exit")
 
 
 def _interactive_undo(log_dir: Path) -> None:
@@ -751,6 +759,7 @@ def run_interactive(
     rules_path: Path,
     log_dir: Path,
     allow_temp_sandbox: bool = False,
+    kebab_case: bool = False,
 ) -> int:
     """Run the numbered interactive terminal menu loop."""
     current_targets = list(targets)
@@ -763,18 +772,21 @@ def run_interactive(
             print(f"Error loading rules from {rules_path}: {exc}", file=sys.stderr)
             return 1
 
-        items, notices = build_plan(current_targets, rules, allow_temp_sandbox=allow_temp)
+        items, notices = build_plan(
+            current_targets, rules, allow_temp_sandbox=allow_temp, kebab_case=kebab_case
+        )
         discovered = discover_clusters(items)
         active_clusters = [c for c in discovered if _cluster_key(c) in approved_keys]
         if active_clusters:
-            apply_clusters_to_plan(items, active_clusters, resolve_collision)
+            apply_clusters_to_plan(items, active_clusters, resolve_collision, kebab_case=kebab_case)
 
         _print_interactive_header(
             current_targets, items, notices,
             cluster_count=len(discovered), approved_count=len(active_clusters),
+            kebab_case=kebab_case,
         )
         try:
-            choice = input("Enter choice (1-6): ").strip()
+            choice = input("Enter choice (1-7): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting Sweep.")
             return 0
@@ -817,10 +829,13 @@ def run_interactive(
         elif choice == "5":
             _interactive_review_clusters(discovered, approved_keys, rules_path)
         elif choice == "6":
+            kebab_case = not kebab_case
+            print(f"Kebab-case renaming is now {'ON' if kebab_case else 'OFF'}.")
+        elif choice == "7":
             print("Goodbye.")
             return 0
         else:
-            print("Invalid choice. Please enter a number from 1 to 6.")
+            print("Invalid choice. Please enter a number from 1 to 7.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -830,6 +845,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", action="append", dest="targets", help="Target folder to scan (repeatable).")
     parser.add_argument("--rules", type=Path, default=default_rules_path(), help="Path to rules.json.")
     parser.add_argument("--log-dir", type=Path, default=None, help="Override directory for undo logs.")
+    parser.add_argument(
+        "--kebab",
+        action="store_true",
+        help="Normalise destination filenames to lowercase kebab-case (opt-in).",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
     undo_parser = subparsers.add_parser("undo", help="Reverse a previously applied run.")
@@ -879,7 +899,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error loading rules from {args.rules}: {exc}", file=sys.stderr)
         return 1
 
-    items, notices = build_plan(targets, rules, allow_temp_sandbox=explicit_targets)
+    items, notices = build_plan(
+        targets, rules, allow_temp_sandbox=explicit_targets, kebab_case=args.kebab
+    )
     print(format_plan_report(items, notices, dry_run=not args.apply))
     if not args.apply:
         return 0

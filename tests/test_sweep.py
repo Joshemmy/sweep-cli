@@ -396,14 +396,14 @@ class TestSweepV1(unittest.TestCase):
 
         # Part A: verify sweep.main([]) enters interactive mode when stdin is a TTY,
         # switches to a custom sandbox folder (4 -> 5), previews (1), cancels apply (2 -> no),
-        # confirms apply (2 -> yes), undoes run 1 (3 -> 1), and exits (6).
+        # confirms apply (2 -> yes), undoes run 1 (3 -> 1), and exits (7).
         inputs = iter([
             "4", "5", str(alt_target),
             "1",
             "2", "no",
             "2", "yes",
             "3", "1",
-            "6",
+            "7",
         ])
         out_buf = io.StringIO()
         with (
@@ -418,7 +418,8 @@ class TestSweepV1(unittest.TestCase):
 
         output = out_buf.getvalue()
         self.assertEqual(exit_code, 0)
-        self.assertIn("=== Sweep v2 Interactive Mode ===", output)
+        self.assertIn("=== Sweep v3 Interactive Mode ===", output)
+        self.assertIn("Kebab-case renaming: OFF", output)
         self.assertIn("File types: .lnk: 1, .pdf: 1, .png: 1", output)
         self.assertIn("Loose files found: 2 planned, 1 skipped", output)
         self.assertIn("Title: Receipts", output)
@@ -432,7 +433,7 @@ class TestSweepV1(unittest.TestCase):
         # Part B: verify initial extension breakdown when sandbox target is active at startup.
         buf_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["6"])),
+            mock.patch("builtins.input", side_effect=iter(["7"])),
             contextlib.redirect_stdout(buf_b),
         ):
             code_b = sweep.run_interactive(
@@ -636,7 +637,7 @@ class TestSweepV1(unittest.TestCase):
         # Approve cluster for session only (answer 'n' to saving), preview (1), then apply (2 -> yes).
         out_a = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["5", "1", "n", "1", "2", "yes", "6"])),
+            mock.patch("builtins.input", side_effect=iter(["5", "1", "n", "1", "2", "yes", "7"])),
             contextlib.redirect_stdout(out_a),
         ):
             code_a = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
@@ -654,7 +655,7 @@ class TestSweepV1(unittest.TestCase):
         sweep.undo_run(self.log_dir)
         out_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["5", "1", "yes", "6"])),
+            mock.patch("builtins.input", side_effect=iter(["5", "1", "yes", "7"])),
             contextlib.redirect_stdout(out_b),
         ):
             code_b = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
@@ -698,16 +699,125 @@ class TestSweepV1(unittest.TestCase):
         self.assertIn("Target change cancelled.", out.getvalue())
         self.assertIn("Cluster review cancelled.", out.getvalue())
 
+    def test_kebab_case_normalisation_and_opt_in_default_off(self) -> None:
+        self.assertEqual(sweep.normalise_kebab_stem("My_Report 2026 (Final)!"), "my-report-2026-final")
+        self.assertEqual(sweep.normalise_kebab_stem("  ___Hello---World___  "), "hello-world")
+        self.assertEqual(
+            sweep.normalise_kebab_filename("Q4_Budget Summary (Draft)!.PDF"),
+            "q4-budget-summary-draft.pdf",
+        )
+
+        # Opt-in default OFF: without --kebab, original mixed-case filename is preserved.
+        mixed = _make_old(self.target / "My_Report 2026!.PDF", content=b"mixed")
+        items_default, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True)
+        self.assertEqual(Path(items_default[0]["destination"]).name, "My_Report 2026!.PDF")
+        self.assertTrue(mixed.exists())
+
+    def test_kebab_case_empty_and_reserved_stem_fallback(self) -> None:
+        for invalid_stem in ("---", "___!@#", "✓✓✓", "CON", "prn", "Aux", "NUL", "com1", "COM9", "lpt1", "LPT9", "__con__"):
+            self.assertEqual(sweep.normalise_kebab_stem(invalid_stem), "", msg=invalid_stem)
+
+        for original in ("---.TXT", "___!.PDF", "✓✓✓.PNG", "__CON__.PDF", "_aux_.TXT", "LPT1.DOCX"):
+            self.assertEqual(sweep.normalise_kebab_filename(original), original)
+
+        _make_old(self.target / "---.TXT", content=b"dash")
+        _make_old(self.target / "__CON__.PDF", content=b"con")
+        items, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True, kebab_case=True)
+        dest_names = {Path(i["source"]).name: Path(i["destination"]).name for i in items}
+        self.assertEqual(dest_names["---.TXT"], "---.TXT")
+        self.assertEqual(dest_names["__CON__.PDF"], "__CON__.PDF")
+
+    def test_kebab_case_collision_after_normalisation_and_clusters(self) -> None:
+        _make_old(self.target / "Project_Plan.PDF", content=b"first")
+        _make_old(self.target / "Project Plan!.pdf", content=b"second")
+
+        items, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True, kebab_case=True)
+        dest_names = sorted(Path(i["destination"]).name for i in items)
+        self.assertEqual(dest_names, ["project-plan (1).pdf", "project-plan.pdf"])
+
+        # Verify apply_clusters_to_plan also normalises before resolve_collision.
+        cluster_dir = self.root / "ClusterBox"
+        _make_old(cluster_dir / "Orion Spec.PDF", content=b"c1")
+        _make_old(cluster_dir / "orion_spec!.pdf", content=b"c2")
+        _make_old(cluster_dir / "Orion Notes_2026.TXT", content=b"c3")
+
+        c_items, _ = sweep.build_plan([cluster_dir], self.rules, allow_temp_sandbox=True, kebab_case=True)
+        clusters = clustering.discover_clusters(c_items)
+        self.assertEqual([c.label for c in clusters], ["Orion"])
+        clustering.apply_clusters_to_plan(c_items, clusters, sweep.resolve_collision, kebab_case=True)
+        c_dests = sorted(Path(i["destination"]).relative_to(cluster_dir).as_posix() for i in c_items)
+        self.assertEqual(
+            c_dests,
+            ["Orion/orion-notes-2026.txt", "Orion/orion-spec (1).pdf", "Orion/orion-spec.pdf"],
+        )
+
+    def test_kebab_case_cli_apply_and_full_wal_undo(self) -> None:
+        inv = _make_old(self.target / "My_Invoice 2026!.PDF", content=b"invoice-bytes")
+        pic = _make_old(self.target / "Holiday_Photo 01.JPG", content=b"photo-bytes")
+
+        apply_code = sweep.main([
+            "--apply", "--kebab",
+            "--target", str(self.target),
+            "--rules", str(DEFAULT_RULES_PATH),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+        self.assertFalse(inv.exists())
+        self.assertFalse(pic.exists())
+        self.assertEqual((self.target / "Receipts" / "my-invoice-2026.pdf").read_bytes(), b"invoice-bytes")
+        self.assertEqual((self.target / "Images" / "holiday-photo-01.jpg").read_bytes(), b"photo-bytes")
+
+        undo_code = sweep.main(["undo", "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertTrue(inv.exists())
+        self.assertTrue(pic.exists())
+        self.assertEqual(inv.read_bytes(), b"invoice-bytes")
+        self.assertEqual(pic.read_bytes(), b"photo-bytes")
+
+    def test_interactive_kebab_toggle_off_by_default_and_on(self) -> None:
+        src = _make_old(self.target / "Meeting_Notes 2026!.TXT", content=b"notes")
+        out = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["6", "1", "2", "yes", "7"])),
+            contextlib.redirect_stdout(out),
+        ):
+            code = sweep.run_interactive([self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True)
+
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("6. Kebab-case renaming: OFF", text)
+        self.assertIn("Kebab-case renaming is now ON.", text)
+        self.assertIn("6. Kebab-case renaming: ON", text)
+        self.assertIn("meeting-notes-2026.txt", text)
+        self.assertFalse(src.exists())
+        self.assertEqual((self.target / "Documents" / "meeting-notes-2026.txt").read_bytes(), b"notes")
+
+    def test_default_rules_path_resolves_across_working_directories(self) -> None:
+        _make_old(self.target / "acme_receipt.pdf")
+        old_cwd = Path.cwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.root)
+            self.assertEqual(sweep.default_rules_path(), DEFAULT_RULES_PATH.resolve())
+            with contextlib.redirect_stdout(buf):
+                code = sweep.main(["--target", str(self.target), "--log-dir", str(self.log_dir)])
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(code, 0)
+        self.assertIn("Title: Receipts", buf.getvalue())
+
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
         clustering_src = (REPO_ROOT / "clustering.py").read_text(encoding="utf-8")
         rules_src = DEFAULT_RULES_PATH.read_text(encoding="utf-8")
+        readme_src = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        pyproject_src = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         tests_src = Path(__file__).read_text(encoding="utf-8")
 
         for source in (sweep_src, clustering_src):
             for forbidden in ("unlink(", "rmdir(", "rmtree("):
                 self.assertNotIn(forbidden, source)
-        for content in (sweep_src, clustering_src, rules_src, tests_src):
+        for content in (sweep_src, clustering_src, rules_src, readme_src, pyproject_src, tests_src):
             self.assertNotIn("\u2014", content)
             self.assertNotIn("\u2192", content)
 

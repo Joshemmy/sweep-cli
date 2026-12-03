@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "filesweep"
+version = "3.0.0"
+description = "Safe, reversible Windows command-line file organiser."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+sweep = "sweep:main"
+
+[tool.setuptools]
+py-modules = ["sweep", "clustering"]
+

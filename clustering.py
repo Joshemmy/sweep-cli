@@ -85,6 +85,24 @@ def validate_folder_name(name: str, field_name: str = "folder") -> str:
     return name
 
 
+def normalise_kebab_stem(stem: str) -> str:
+    """Return a lowercase kebab-case stem, or '' if empty or Windows-reserved."""
+    cleaned = "".join(ch if ch.isalnum() else "-" for ch in stem.lower())
+    normalised = re.sub(r"-+", "-", cleaned).strip("-")
+    if not normalised or normalised.upper() in WINDOWS_RESERVED_NAMES:
+        return ""
+    return normalised
+
+
+def normalise_kebab_filename(filename: str) -> str:
+    """Normalise filename stem to kebab-case and lowercase its extension."""
+    path = Path(filename)
+    stem = normalise_kebab_stem(path.stem)
+    if not stem:
+        return filename
+    return f"{stem}{path.suffix.lower()}"
+
+
 def is_noise_token(token: str) -> bool:
     """Return True if a lowercase token is generic noise, numeric, or a tag."""
     low = token.lower()
@@ -180,6 +198,7 @@ def apply_clusters_to_plan(
     items: list[dict],
     approved_clusters: list[CandidateCluster],
     resolve_collision_fn: Callable[[Path, set[str]], Path],
+    kebab_case: bool = False,
 ) -> list[dict]:
     """Apply approved clusters to planned items and recalculate all collisions."""
     if not approved_clusters:
@@ -217,5 +236,6 @@ def apply_clusters_to_plan(
         folder_key = (t_key, raw_cat.casefold())
         canonical_cat = canonical_folders.setdefault(folder_key, raw_cat)
         item["category"] = canonical_cat
-        item["destination"] = str(resolve_collision_fn(target / canonical_cat / src.name, reserved))
+        dest_name = normalise_kebab_filename(src.name) if kebab_case else src.name
+        item["destination"] = str(resolve_collision_fn(target / canonical_cat / dest_name, reserved))
     return items
