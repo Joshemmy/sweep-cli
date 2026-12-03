@@ -1257,6 +1257,28 @@ class TestSweepV1(unittest.TestCase):
         self.assertEqual(f_atlas.read_bytes(), b"incoming-atlas")
         self.assertEqual((mixed_dir / "atlas-docs-notes.txt").read_bytes(), b"existing-atlas")
 
+    def test_letter_digit_boundary_tokenisation_matching_and_clustering(self) -> None:
+        self.assertEqual(clustering.tokenise_stem("REPORT1"), ["report"])
+        self.assertEqual(clustering.tokenise_stem("Invoice2026"), ["invoice"])
+        self.assertEqual(clustering.tokenise_stem("2026Tax"), ["tax"])
+        self.assertEqual(clustering.tokenise_stem("CHAMA REPORT1"), ["chama", "report"])
+        # Version, meridiem, ordinal, episode, and media tags remain filtered as noise.
+        self.assertEqual(clustering.tokenise_stem("meeting_10am_v2_1st_mp3_s01e01"), ["meeting"])
+
+        (self.target / "chama-report").mkdir()
+        _make_old(self.target / "CHAMA REPORT1.pdf", content=b"chama")
+        _make_old(self.target / "Budget1.pdf", content=b"b1")
+        _make_old(self.target / "Budget2.pdf", content=b"b2")
+        _make_old(self.target / "Budget3.pdf", content=b"b3")
+
+        items, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True)
+        by_name = {Path(i["source"]).name: i for i in items}
+        self.assertEqual(by_name["CHAMA REPORT1.pdf"]["category"], "chama-report")
+        self.assertEqual(by_name["CHAMA REPORT1.pdf"]["rule"], "Existing folder: chama-report")
+
+        clusters = clustering.discover_clusters(items)
+        self.assertEqual([(c.label, len(c.item_indices)) for c in clusters], [("Budget", 3)])
+
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
         clustering_src = (REPO_ROOT / "clustering.py").read_text(encoding="utf-8")

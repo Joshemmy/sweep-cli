@@ -136,9 +136,15 @@ def is_noise_token(token: str) -> bool:
 
 
 def tokenise_stem(stem: str) -> list[str]:
-    """Split a filename stem on non-alphanumeric separators and drop noise."""
-    raw_tokens = re.findall(r"[A-Za-z0-9]+", stem)
-    return [tok.lower() for tok in raw_tokens if not is_noise_token(tok)]
+    """Split a filename stem on separators and letter/digit boundaries, dropping noise."""
+    tokens: list[str] = []
+    for chunk in re.findall(r"[A-Za-z0-9]+", stem):
+        if is_noise_token(chunk):
+            continue
+        for subtok in re.findall(r"[A-Za-z]+|[0-9]+", chunk):
+            if not is_noise_token(subtok):
+                tokens.append(subtok.lower())
+    return tokens
 
 
 def detect_folder_project_marker(folder: Path) -> tuple[str | None, str | None]:
