@@ -523,6 +523,62 @@ class TestSweepV1(unittest.TestCase):
         labels = [(c.label, len(c.item_indices)) for c in clusters]
         self.assertEqual(labels, [("Cobalt Atlas", 3), ("Orion", 3)])
 
+    def test_office_temp_files_always_skipped(self) -> None:
+        office_doc = _make_old(self.target / "~$document.docx", age_hours=72.0)
+        office_xls = _make_old(self.target / "~$budget.xlsx", age_hours=72.0)
+        normal_doc = _make_old(self.target / "document.docx", age_hours=72.0)
+
+        exit_code = sweep.main([
+            "--apply",
+            "--target", str(self.target),
+            "--rules", str(DEFAULT_RULES_PATH),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(office_doc.exists())
+        self.assertTrue(office_xls.exists())
+        self.assertFalse(normal_doc.exists())
+        self.assertTrue((self.target / "Documents" / "document.docx").exists())
+
+    def test_clustering_deduplicates_overlaps_and_filters_months_and_titles(self) -> None:
+        # Overlapping 1-token vs 2-token sets must keep only the single clearest group.
+        for name in (
+            "alpha_beta_one.pdf",
+            "alpha_beta_two.pdf",
+            "alpha_beta_three.pdf",
+            "alpha_overview.pdf",
+            "strategic_concept_a.docx",
+            "strategic_concept_b.docx",
+            "strategic_concept_c.docx",
+            "jan_one.txt",
+            "jan_two.txt",
+            "jan_three.txt",
+            "dec_one.txt",
+            "dec_two.txt",
+            "dec_three.txt",
+            "mr_juliet.pdf",
+            "mr_bravo.pdf",
+            "mr_charlie.pdf",
+            "mrs_delta.pdf",
+            "mrs_echo.pdf",
+            "mrs_foxtrot.pdf",
+            "dr_golf.docx",
+            "dr_hotel.docx",
+            "dr_india.docx",
+            "mr_sunday_1.docx",
+            "mr_sunday_2.docx",
+            "mr_sunday_3.docx",
+        ):
+            _make_old(self.target / name)
+
+        items, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True)
+        clusters = clustering.discover_clusters(items)
+        summary = [(c.label, len(c.item_indices)) for c in clusters]
+        self.assertEqual(summary, [("Alpha", 4), ("Strategic Concept", 3), ("Sunday", 3)])
+
+        all_indices = [idx for c in clusters for idx in c.item_indices]
+        self.assertEqual(len(all_indices), len(set(all_indices)))
+
     def test_clustering_post_build_plan_safety_isolation(self) -> None:
         # <24h files, partials, and project-safe folders must never be clustered.
         for idx in range(3):
@@ -586,7 +642,8 @@ class TestSweepV1(unittest.TestCase):
             code_a = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
 
         self.assertEqual(code_a, 0)
-        self.assertIn("Auto-discovered clusters: 1 available", out_a.getvalue())
+        self.assertIn("Suggested file groups: 1 found", out_a.getvalue())
+        self.assertIn("Move 3 files in Downloads into 'Cobalt Atlas'", out_a.getvalue())
         self.assertIn("Cluster: Cobalt Atlas", out_a.getvalue())
         self.assertEqual(sandbox_rules.read_text(encoding="utf-8"), initial_rules_text)
         self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_one.pdf").exists())

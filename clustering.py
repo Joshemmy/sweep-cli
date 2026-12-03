@@ -37,11 +37,18 @@ GENERIC_DOC_CAPTURE_TOKENS = frozenset({
     "scan", "scanned", "screen", "screenshot", "screenshots", "untitled",
     "vid", "video", "whatsapp",
 })
+MONTH_AND_TITLE_TOKENS = frozenset({
+    "jan", "january", "feb", "february", "mar", "march", "apr", "april",
+    "may", "jun", "june", "jul", "july", "aug", "august", "sep", "sept",
+    "september", "oct", "october", "nov", "november", "dec", "december",
+    "mr", "mrs", "ms", "dr",
+})
 NOISE_TOKENS = (
     STOPWORD_TOKENS
     | MEDIA_RELEASE_TOKENS
     | VERSION_COPY_TOKENS
     | GENERIC_DOC_CAPTURE_TOKENS
+    | MONTH_AND_TITLE_TOKENS
 )
 
 _EPISODE_RE = re.compile(r"^s\d{2}e\d{2}$", re.IGNORECASE)
@@ -81,7 +88,7 @@ def validate_folder_name(name: str, field_name: str = "folder") -> str:
 def is_noise_token(token: str) -> bool:
     """Return True if a lowercase token is generic noise, numeric, or a tag."""
     low = token.lower()
-    if not low or low.isdigit() or low in NOISE_TOKENS:
+    if len(low) < 2 or low.isdigit() or low in NOISE_TOKENS:
         return True
     return bool(
         _EPISODE_RE.match(low)
@@ -134,32 +141,34 @@ def discover_clusters(
             if len(tokens) >= 2:
                 two_tok_groups[(tokens[0], tokens[1])].append((idx, name))
 
-        covered_sets: set[frozenset[int]] = set()
         candidates: list[tuple[tuple[str, ...], list[tuple[int, str]]]] = []
-        for kw_pair, group in sorted(two_tok_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        for kw_pair, group in two_tok_groups.items():
             if len(group) >= min_files:
                 candidates.append((kw_pair, group))
-                covered_sets.add(frozenset(idx for idx, _ in group))
-        for kw_single, group in sorted(one_tok_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        for kw_single, group in one_tok_groups.items():
             if len(group) >= min_files:
-                idx_set = frozenset(idx for idx, _ in group)
-                if idx_set in covered_sets:
-                    continue
                 candidates.append((kw_single, group))
 
+        # Prefer larger groups; break ties by 2-token specificity so overlapping duplicates disappear.
+        candidates.sort(key=lambda item: (-len(item[1]), -len(item[0]), item[0]))
+        claimed_indices: set[int] = set()
         for kw_tuple, group in candidates:
+            remaining = [(idx, name) for idx, name in group if idx not in claimed_indices]
+            if len(remaining) < min_files:
+                continue
             label = _format_cluster_label(kw_tuple)
             try:
                 validate_folder_name(label, "cluster")
             except ValueError:
                 continue
+            claimed_indices.update(idx for idx, _ in remaining)
             clusters.append(
                 CandidateCluster(
                     target=target,
                     label=label,
                     keywords=kw_tuple,
-                    item_indices=tuple(idx for idx, _ in group),
-                    sample_names=tuple(name for _, name in group[:max_samples]),
+                    item_indices=tuple(idx for idx, _ in remaining),
+                    sample_names=tuple(name for _, name in remaining[:max_samples]),
                 )
             )
 

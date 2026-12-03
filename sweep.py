@@ -267,6 +267,8 @@ def _evaluate_entry(
     src = Path(entry.path)
     if entry.is_symlink():
         return _skip_record(src, "Symbolic link")
+    if src.name.startswith("~$"):
+        return _skip_record(src, "Temporary Microsoft Office file (~$)")
     if project_marker is not None:
         return _skip_record(src, f"Project-safe mode: marker '{project_marker}' present")
     if is_system_path(src, allow_temp_subdir=allow_temp_subdir):
@@ -533,13 +535,13 @@ def _print_interactive_header(
     print(f"\nLoose files found: {planned} planned, {skipped} skipped")
     print(f"File types: {breakdown}")
     if cluster_count:
-        print(f"Auto-discovered clusters: {cluster_count} available ({approved_count} approved)")
+        print(f"Suggested file groups: {cluster_count} found ({approved_count} selected for this run)")
     print("\nChoose an option:")
     print("  1. Preview full move plan")
     print("  2. Apply move plan")
     print("  3. Undo a previous run")
     print("  4. Change target folder")
-    print("  5. Review auto-discovered clusters")
+    print("  5. Review suggested file groups")
     print("  6. Exit")
 
 
@@ -679,22 +681,25 @@ def _interactive_review_clusters(
     approved_keys: set[tuple[str, tuple[str, ...]]],
     rules_path: Path,
 ) -> None:
-    """Display candidate clusters and let the user approve or save them."""
+    """Display suggested file groups and let the user select or save them."""
     if not discovered:
-        print("\nNo auto-discovered clusters (3+ matching planned files) found.")
+        print("\nNo suggested file groups (3 or more similarly named files) found.")
         return
 
-    print("\nAuto-discovered clusters:")
+    print("\nSuggested file groups (3+ similarly named files):")
     for idx, cluster in enumerate(discovered, start=1):
-        status = " [approved]" if _cluster_key(cluster) in approved_keys else ""
+        status = " [selected]" if _cluster_key(cluster) in approved_keys else ""
         samples = ", ".join(cluster.sample_names)
         print(
-            f"  {idx}. {cluster.label} ({len(cluster.item_indices)} files in "
-            f"{cluster.target.name}){status}: {samples}"
+            f"  {idx}. Move {len(cluster.item_indices)} files in {cluster.target.name} "
+            f"into '{cluster.label}'{status}"
         )
-    print("  0. Cancel")
+        print(f"     Examples: {samples}")
+    print("  0. Go back")
     try:
-        raw = input("Enter cluster number(s) to approve (e.g. 1,2 or 'all'): ").strip().lower()
+        raw = input(
+            "Select group numbers to use for this run (e.g. 1 or 1,2, 'all', or 0 to go back): "
+        ).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print("\nCluster review cancelled.")
         return
@@ -719,10 +724,13 @@ def _interactive_review_clusters(
 
     for cluster in selected:
         approved_keys.add(_cluster_key(cluster))
-    print(f"Approved {len(selected)} cluster(s) for this session.")
+    print(
+        f"Selected {len(selected)} file group(s) for this run "
+        "(use option 1 to preview or option 2 to apply)."
+    )
 
     try:
-        save_ans = input("Save approved cluster(s) as permanent rules in rules.json? (y/n): ").strip().lower()
+        save_ans = input("Save selected group(s) to rules.json for future runs too? (y/n): ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         print("\nSkipped saving to rules.json.")
         return
@@ -735,7 +743,7 @@ def _interactive_review_clusters(
         if saved:
             print(f"Saved rule(s) to {rules_path}: {', '.join(saved)}")
         else:
-            print("Selected cluster rule(s) already exist in rules.json.")
+            print("Selected group rule(s) already exist in rules.json.")
 
 
 def run_interactive(
