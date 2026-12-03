@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib.metadata
 import io
 import json
 import os
@@ -61,6 +62,15 @@ _kernel32.CreateFileW.restype = wintypes.HANDLE
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+FALLBACK_VERSION = "3.0.0"
+
+
+def get_version() -> str:
+    """Return the installed package version or fallback version string."""
+    try:
+        return importlib.metadata.version("filesweep")
+    except importlib.metadata.PackageNotFoundError:
+        return FALLBACK_VERSION
 
 
 def utc_now_iso() -> str:
@@ -670,8 +680,42 @@ def format_plan_report(
     return "\n".join(lines)
 
 
+def _resolve_apply_mode(planned: list[dict], mode: str | None) -> str:
+    """Return the operation mode name, inferring from planned entries if omitted."""
+    if mode:
+        return mode
+    if any(str(item.get("rule", "")).startswith("Rename:") or item.get("entry_type") == "folder" for item in planned):
+        return "Batch rename"
+    if any(str(item.get("rule", "")).startswith("Cluster:") for item in planned):
+        return "Guided sort"
+    return "Sort"
+
+
+def _build_wal_summary(mode: str, entries: list[dict], pre_skipped: int = 0) -> dict[str, int]:
+    """Build lightweight move and rename counts from WAL entries."""
+    committed_files = sum(
+        1 for e in entries if e.get("status") == "committed" and e.get("entry_type", "file") != "folder"
+    )
+    folder_renames = sum(
+        1 for e in entries if e.get("status") == "committed" and e.get("entry_type") == "folder"
+    )
+    entry_skipped = sum(1 for e in entries if e.get("status") == "skipped")
+    failed = sum(1 for e in entries if e.get("status") == "failed")
+    return {
+        "file_moves": 0 if mode == "Batch rename" else committed_files,
+        "file_renames": committed_files if mode == "Batch rename" else 0,
+        "folder_renames": folder_renames,
+        "skipped": pre_skipped + entry_skipped,
+        "failed": failed,
+    }
+
+
 def apply_plan(
-    items: list[dict], targets: list[Path], rules_path: Path, log_dir: Path
+    items: list[dict],
+    targets: list[Path],
+    rules_path: Path,
+    log_dir: Path,
+    mode: str | None = None,
 ) -> tuple[str | None, dict[str, int]]:
     """Execute planned moves or renames using write-ahead logging to log_dir."""
     planned = [item for item in items if item["status"] == "planned"]
@@ -680,6 +724,7 @@ def apply_plan(
     if not planned:
         return None, summary
 
+    resolved_mode = _resolve_apply_mode(planned, mode)
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     log_path = log_dir / f"{run_id}.json"
     entries = [
@@ -691,9 +736,15 @@ def apply_plan(
         for idx, item in enumerate(planned)
     ]
     log_payload = {
-        "run_id": run_id, "created_at": utc_now_iso(),
-        "targets": [str(t) for t in targets], "rules_path": str(rules_path),
-        "status": "in_progress", "entries": entries,
+        "run_id": run_id,
+        "created_at": utc_now_iso(),
+        "mode": resolved_mode,
+        "targets": [str(Path(t).resolve(strict=False)) for t in targets],
+        "rules_path": str(rules_path),
+        "status": "in_progress",
+        "undone": False,
+        "summary": _build_wal_summary(resolved_mode, entries, pre_skipped=pre_skipped),
+        "entries": entries,
     }
     write_json_atomic(log_path, log_payload)
 
@@ -744,6 +795,7 @@ def apply_plan(
 
     log_payload["status"] = "completed_with_errors" if summary["failed"] else "completed"
     log_payload["completed_at"] = utc_now_iso()
+    log_payload["summary"] = _build_wal_summary(resolved_mode, entries, pre_skipped=pre_skipped)
     write_json_atomic(log_path, log_payload)
     return run_id, summary
 
@@ -757,7 +809,8 @@ def _select_log_file(log_dir: Path, run_id: str | None) -> Path:
             raise FileNotFoundError(f"Run log not found: {candidate}")
         return candidate
     for log_file in sorted(log_dir.glob("*.json"), reverse=True):
-        if json.loads(log_file.read_text(encoding="utf-8")).get("status") != "undone":
+        payload = json.loads(log_file.read_text(encoding="utf-8"))
+        if not (payload.get("undone") is True or payload.get("status") == "undone"):
             return log_file
     raise FileNotFoundError("No active run logs available to undo.")
 
@@ -805,10 +858,286 @@ def undo_run(log_dir: Path, run_id: str | None = None) -> tuple[str, dict[str, i
         entry["updated_at"] = utc_now_iso()
         write_json_atomic(log_path, log_payload)
 
-    log_payload["status"] = "undo_partial" if summary["failed"] else "undone"
+    if summary["failed"]:
+        log_payload["status"] = "undo_partial"
+        log_payload["undone"] = False
+    else:
+        log_payload["status"] = "undone"
+        log_payload["undone"] = True
     log_payload["undone_at"] = utc_now_iso()
     write_json_atomic(log_path, log_payload)
     return resolved_id, summary
+
+
+def _parse_wal_timestamp(payload: dict, log_path: Path | None = None) -> datetime | None:
+    """Parse run timestamp from created_at, run_id, or log file mtime as UTC datetime."""
+    raw_ts = str(payload.get("created_at", "")).strip()
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    run_id = str(payload.get("run_id", "")).strip()
+    match = re.match(r"^(\d{8}T\d{6})Z(?:_|$)", run_id)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    if log_path is not None:
+        try:
+            return datetime.fromtimestamp(log_path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            pass
+    return None
+
+
+def format_relative_timestamp(dt: datetime | None, now: datetime | None = None) -> str:
+    """Format a UTC or aware datetime as relative age plus readable local timestamp."""
+    if dt is None:
+        return "unknown time"
+    dt_utc = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    if now is None:
+        now_utc = datetime.now(timezone.utc)
+    else:
+        now_utc = now.astimezone(timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    seconds = max(0, int((now_utc - dt_utc).total_seconds()))
+    if seconds < 60:
+        rel = "just now"
+    elif seconds < 3600:
+        mins = seconds // 60
+        rel = f"{mins} {'min' if mins == 1 else 'mins'} ago"
+    elif seconds < 86400:
+        hours = seconds // 3600
+        rel = f"{hours} {'hour' if hours == 1 else 'hours'} ago"
+    elif seconds < 86400 * 7:
+        days = seconds // 86400
+        rel = f"{days} {'day' if days == 1 else 'days'} ago"
+    elif seconds < 86400 * 30:
+        weeks = seconds // (86400 * 7)
+        rel = f"{weeks} {'week' if weeks == 1 else 'weeks'} ago"
+    elif seconds < 86400 * 365:
+        months = max(1, seconds // (86400 * 30))
+        rel = f"{months} {'month' if months == 1 else 'months'} ago"
+    else:
+        years = max(1, seconds // (86400 * 365))
+        rel = f"{years} {'year' if years == 1 else 'years'} ago"
+    local_str = dt_utc.astimezone().strftime("%d %b %Y, %H:%M")
+    return f"{rel} ({local_str})"
+
+
+def _infer_wal_targets(payload: dict, entries: list[dict]) -> list[str]:
+    """Return target folder paths from metadata or infer them from WAL entries."""
+    raw_targets = payload.get("targets")
+    if isinstance(raw_targets, list):
+        cleaned = [str(t) for t in raw_targets if str(t).strip()]
+        if cleaned:
+            return cleaned
+    inferred: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        raw_src = str(entry.get("source", "")).strip()
+        if not raw_src:
+            continue
+        parent = Path(raw_src).parent
+        key = _collision_key(parent)
+        if key not in seen:
+            seen.add(key)
+            inferred.append(str(parent))
+    return inferred
+
+
+def _infer_wal_mode(payload: dict, entries: list[dict]) -> str:
+    """Return operation mode from metadata or infer it from legacy WAL entries."""
+    explicit = str(payload.get("mode", "")).strip()
+    if explicit:
+        return explicit
+    summary_meta = payload.get("summary")
+    if isinstance(summary_meta, dict) and str(summary_meta.get("mode", "")).strip():
+        return str(summary_meta["mode"]).strip()
+    if any(
+        str(e.get("rule", "")).startswith("Rename:")
+        or e.get("entry_type") == "folder"
+        or e.get("category") in {"File renames", "Folder renames"}
+        for e in entries
+    ):
+        return "Batch rename"
+    if any(str(e.get("rule", "")).startswith("Cluster:") for e in entries):
+        return "Guided sort"
+    return "Sort"
+
+
+def _infer_wal_counts(payload: dict, entries: list[dict]) -> tuple[int, int]:
+    """Return (file_count, folder_count) from summary metadata or WAL entries."""
+    summary_meta = payload.get("summary")
+    if isinstance(summary_meta, dict) and payload.get("status") != "in_progress":
+        has_new_keys = any(
+            k in summary_meta for k in ("file_moves", "file_renames", "folder_renames", "file_count", "folder_count")
+        )
+        if has_new_keys:
+            if "file_moves" in summary_meta or "file_renames" in summary_meta:
+                file_count = int(summary_meta.get("file_moves", 0)) + int(summary_meta.get("file_renames", 0))
+            else:
+                file_count = int(summary_meta.get("file_count", 0))
+            folder_count = int(summary_meta.get("folder_renames", summary_meta.get("folder_count", 0)))
+            return file_count, folder_count
+    active_entries = [e for e in entries if e.get("status") in {"committed", "pending", "undone"}]
+    folder_count = sum(
+        1 for e in active_entries if e.get("entry_type") == "folder" or e.get("rule") == "Rename: Folder"
+    )
+    file_count = len(active_entries) - folder_count
+    return file_count, folder_count
+
+
+def _format_action_summary(mode: str, file_count: int, folder_count: int) -> str:
+    """Format a concise human-readable action summary for a WAL run."""
+    if mode == "Batch rename":
+        parts: list[str] = []
+        if file_count:
+            parts.append(f"{file_count} {'file' if file_count == 1 else 'files'}")
+        if folder_count:
+            parts.append(f"{folder_count} {'folder' if folder_count == 1 else 'folders'}")
+        if not parts:
+            parts.append("0 items")
+        return f"{mode} | {', '.join(parts)}"
+    if folder_count > 0:
+        return (
+            f"{mode} | {file_count} {'file' if file_count == 1 else 'files'}, "
+            f"{folder_count} {'folder' if folder_count == 1 else 'folders'}"
+        )
+    return f"{mode} | {file_count} {'file' if file_count == 1 else 'files'} moved"
+
+
+def summarise_wal_run(
+    payload: dict, log_path: Path | None = None, now: datetime | None = None
+) -> dict:
+    """Normalise new and legacy WAL payloads into display-ready run metadata."""
+    entries = payload.get("entries", [])
+    if not isinstance(entries, list):
+        entries = []
+    is_undone = payload.get("undone") is True or payload.get("status") == "undone"
+    status_tag = "[Undone]" if is_undone else "[Active]"
+    timestamp = _parse_wal_timestamp(payload, log_path)
+    mode = _infer_wal_mode(payload, entries)
+    file_count, folder_count = _infer_wal_counts(payload, entries)
+    targets = _infer_wal_targets(payload, entries)
+    return {
+        "run_id": str(payload["run_id"]),
+        "log_path": log_path,
+        "payload": payload,
+        "status": str(payload.get("status", "unknown")),
+        "is_undone": is_undone,
+        "status_tag": status_tag,
+        "timestamp": timestamp,
+        "time_display": format_relative_timestamp(timestamp, now=now),
+        "mode": mode,
+        "file_count": file_count,
+        "folder_count": folder_count,
+        "action_summary": _format_action_summary(mode, file_count, folder_count),
+        "targets": targets,
+        "targets_display": ", ".join(targets) if targets else "(unknown folder)",
+    }
+
+
+def load_wal_runs(log_dir: Path, now: datetime | None = None) -> list[dict]:
+    """Load and summarise all valid WAL logs from log_dir sorted newest first."""
+    if not log_dir.exists():
+        return []
+    runs: list[dict] = []
+    for log_file in log_dir.glob("*.json"):
+        try:
+            payload = json.loads(log_file.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or "run_id" not in payload:
+                continue
+            runs.append(summarise_wal_run(payload, log_path=log_file, now=now))
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue
+    runs.sort(
+        key=lambda r: (
+            r["timestamp"].timestamp() if r["timestamp"] is not None else -1.0,
+            r["log_path"].name if r["log_path"] is not None else r["run_id"],
+        ),
+        reverse=True,
+    )
+    return runs
+
+
+def format_undo_list(runs: list[dict], limit: int = 10) -> str:
+    """Format a clean numbered list of recent runs capped to limit."""
+    shown = runs[:limit]
+    omitted = max(0, len(runs) - len(shown))
+    lines = ["Recent runs:"]
+    for idx, run in enumerate(shown, start=1):
+        lines.append(f"  {idx}. {run['status_tag']} {run['time_display']} | {run['action_summary']}")
+        target_label = "Targets" if len(run["targets"]) > 1 else "Target"
+        lines.append(f"     {target_label}: {run['targets_display']} (run {run['run_id']})")
+    if omitted > 0:
+        noun = "run" if omitted == 1 else "runs"
+        lines.append(
+            f"  Note: Showing the {limit} most recent runs ({omitted} older {noun} not shown; all logs preserved)."
+        )
+    return "\n".join(lines)
+
+
+def build_undo_preview(log_payload: dict) -> list[dict]:
+    """Return ordered list of items that would be restored for a logged run."""
+    preview: list[dict] = []
+    for entry in reversed(log_payload.get("entries", [])):
+        if entry.get("status") not in {"committed", "pending"}:
+            continue
+        src = Path(entry["source"])
+        dest = Path(entry["destination"])
+        is_folder = entry.get("entry_type") == "folder" or dest.is_dir()
+        kind = "Folder" if is_folder else "File"
+        if dest.exists():
+            state = "restore"
+        elif src.exists():
+            state = "already_in_place"
+        else:
+            state = "missing"
+        preview.append({
+            "kind": kind,
+            "source": str(src),
+            "destination": str(dest),
+            "state": state,
+        })
+    return preview
+
+
+def format_undo_preview(
+    log_payload: dict,
+    limit: int | None = None,
+    dry_run_header: bool = False,
+    now: datetime | None = None,
+) -> str:
+    """Format a rollback preview for interactive confirmation or CLI --dry-run."""
+    run_info = summarise_wal_run(log_payload, now=now)
+    preview = build_undo_preview(log_payload)
+    lines: list[str] = []
+    if dry_run_header:
+        lines.append("DRY-RUN PREVIEW (no disk changes made)")
+    lines.append(
+        f"Items to restore for run {run_info['run_id']} "
+        f"({run_info['status_tag']} {run_info['action_summary']} | {run_info['targets_display']}):"
+    )
+    if not preview:
+        lines.append("  No restorable items found in this run.")
+        return "\n".join(lines)
+
+    shown = preview[:limit] if limit is not None else preview
+    for item in shown:
+        prefix = "[Folder] " if item["kind"] == "Folder" else ""
+        if item["state"] == "already_in_place":
+            suffix = " (already at source)"
+        elif item["state"] == "missing":
+            suffix = " (missing on disk)"
+        else:
+            suffix = ""
+        lines.append(f"  - {prefix}{item['destination']} -> {item['source']}{suffix}")
+    if limit is not None and len(preview) > limit:
+        lines.append(f"  ... and {len(preview) - limit} more")
+    return "\n".join(lines)
 
 
 def _is_interactive_session(raw_argv: list[str]) -> bool:
@@ -875,29 +1204,18 @@ def _print_interactive_header(
 
 
 def _interactive_undo(log_dir: Path) -> None:
-    """List recent run logs by number and undo the selected run."""
+    """List recent run logs by number, preview items, and undo the selected run."""
     if not log_dir.exists():
         print(f"No undo logs found in {log_dir}.")
         return
-    recent: list[tuple[str, str, int, str]] = []
-    for log_file in sorted(log_dir.glob("*.json"), reverse=True)[:10]:
-        try:
-            payload = json.loads(log_file.read_text(encoding="utf-8"))
-            recent.append((
-                str(payload["run_id"]),
-                str(payload.get("status", "unknown")),
-                len(payload.get("entries", [])),
-                str(payload.get("created_at", ""))[:19],
-            ))
-        except (OSError, json.JSONDecodeError, KeyError):
-            continue
-    if not recent:
+    runs = load_wal_runs(log_dir)
+    if not runs:
         print("No undo logs available.")
         return
 
-    print("\nRecent runs:")
-    for idx, (rid, status, count, created) in enumerate(recent, start=1):
-        print(f"  {idx}. {rid} [{status}] ({count} moves, {created})")
+    capped = runs[:10]
+    print("")
+    print(format_undo_list(runs, limit=10))
     print("  0. Cancel")
     try:
         choice = input("Select a run number to undo: ").strip()
@@ -907,11 +1225,32 @@ def _interactive_undo(log_dir: Path) -> None:
     if choice in {"", "0"}:
         print("Undo cancelled.")
         return
-    if not choice.isdigit() or not (1 <= int(choice) <= len(recent)):
+    if not choice.isdigit() or not (1 <= int(choice) <= len(capped)):
         print("Invalid selection.")
         return
-    selected_id = recent[int(choice) - 1][0]
-    undone_id, summary = undo_run(log_dir, selected_id)
+
+    selected = capped[int(choice) - 1]
+    if selected["is_undone"]:
+        print(f"Run {selected['run_id']} has already been undone.")
+        return
+
+    preview = build_undo_preview(selected["payload"])
+    if not preview:
+        print(f"Run {selected['run_id']} has no restorable items.")
+        return
+
+    print("")
+    print(format_undo_preview(selected["payload"], limit=5, dry_run_header=False))
+    try:
+        confirm = input("Restore these items now? (y/n): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nUndo cancelled.")
+        return
+    if confirm not in {"y", "yes"}:
+        print("Undo cancelled.")
+        return
+
+    undone_id, summary = undo_run(log_dir, selected["run_id"])
     print(
         f"Undo complete for run {undone_id}: {summary['restored']} restored, "
         f"{summary['already_in_place']} already at source, "
@@ -1093,7 +1432,7 @@ def _interactive_guided_sort(
         print("Move cancelled.")
         return
 
-    run_id, summary = apply_plan(items, targets, rules_path, log_dir)
+    run_id, summary = apply_plan(items, targets, rules_path, log_dir, mode="Guided sort")
     if run_id is None:
         print("No files moved.")
         return
@@ -1240,7 +1579,7 @@ def _interactive_batch_rename(
         print("Rename cancelled.")
         return
 
-    run_id, summary = apply_plan(items, selected_targets, rules_path, log_dir)
+    run_id, summary = apply_plan(items, selected_targets, rules_path, log_dir, mode="Batch rename")
     if run_id is None:
         print("No items renamed.")
         return
@@ -1307,6 +1646,7 @@ def run_interactive(
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for Sweep."""
     parser = argparse.ArgumentParser(prog="sweep", description="Safe, reversible Windows file organiser.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
     parser.add_argument("--apply", action="store_true", help="Execute planned moves (default is dry-run).")
     parser.add_argument("--target", action="append", dest="targets", help="Target folder to scan (repeatable).")
     parser.add_argument("--rules", type=Path, default=default_rules_path(), help="Path to rules.json.")
@@ -1331,6 +1671,16 @@ def build_parser() -> argparse.ArgumentParser:
     undo_parser = subparsers.add_parser("undo", help="Reverse a previously applied run.")
     undo_parser.add_argument("--run", dest="run_id", default=None, help="Specific run ID to undo.")
     undo_parser.add_argument("--log-dir", type=Path, default=argparse.SUPPRESS, help="Override undo log directory.")
+    undo_parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List recent logged runs without undoing.",
+    )
+    undo_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the items that would be restored without modifying disk.",
+    )
     return parser
 
 
@@ -1349,6 +1699,25 @@ def main(argv: list[str] | None = None) -> int:
     log_dir = args.log_dir if getattr(args, "log_dir", None) else default_log_dir()
 
     if args.command == "undo":
+        if args.list:
+            if not log_dir.exists():
+                print(f"No undo logs found in {log_dir}.")
+                return 0
+            runs = load_wal_runs(log_dir)
+            if not runs:
+                print("No undo logs available.")
+                return 0
+            print(format_undo_list(runs, limit=10))
+            return 0
+        if args.dry_run:
+            try:
+                log_path = _select_log_file(log_dir, args.run_id)
+                log_payload = json.loads(log_path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, KeyError, OSError) as exc:
+                print(f"Undo error: {exc}", file=sys.stderr)
+                return 1
+            print(format_undo_preview(log_payload, limit=None, dry_run_header=True))
+            return 0
         try:
             undone_id, summary = undo_run(log_dir, args.run_id)
         except (FileNotFoundError, json.JSONDecodeError, KeyError, OSError) as exc:
@@ -1395,7 +1764,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.apply:
         return 0
 
-    run_id, summary = apply_plan(items, targets, args.rules, log_dir)
+    apply_mode = "Batch rename" if (args.rename_only or args.rename_folders) else "Sort"
+    run_id, summary = apply_plan(items, targets, args.rules, log_dir, mode=apply_mode)
     print("")
     if run_id is None:
         print(f"Apply complete: 0 moved, {summary['skipped']} skipped, 0 failed.")

@@ -51,9 +51,14 @@ sweep --rename-only --rename-folders --target "%USERPROFILE%\Projects" --apply
 # Target specific folders (repeatable) and optionally override rules or log paths
 sweep --target "%USERPROFILE%\Downloads" --target "%USERPROFILE%\Desktop" --rules rules.json --log-dir "%USERPROFILE%\.sweep\logs" --apply
 
-# Undo the most recent run, or reverse a specific run ID
+# List recent runs, preview a rollback, undo the most recent run, or reverse a specific run ID
+sweep undo --list
+sweep undo --dry-run
 sweep undo
 sweep undo --run 20260101T120000Z_ab12cd34
+
+# Show the installed Sweep version
+sweep --version
 ```
 
 ### Interactive Mode
@@ -63,7 +68,7 @@ Running `sweep` (or `python sweep.py`) with no arguments in an interactive termi
 1. Guided sort (review groups, preview plan, then apply)
 2. Switch folder (`Downloads`, `Desktop`, `Documents`, all defaults, or a custom path)
 3. Toggle kebab-case naming (currently OFF/ON; opt-in, defaults to OFF)
-4. Undo a previous run
+4. Undo a previous run (list the 10 most recent runs with status, relative time, action summary, and target folder, preview up to 5 items to restore, then confirm)
 5. Batch rename files or folders (kebab-case) (pick one or more folders, choose files only, subfolders only, or folders and files inside them, preview plan, then confirm)
 6. Exit
 
@@ -73,6 +78,7 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 
 | Command / Flag | Description | Default |
 |---|---|---|
+| `--version` | Show the Sweep version and exit | - |
 | `--apply` | Execute planned moves or renames | Dry-run only |
 | `--kebab` | Normalise destination filenames and auto-created category/cluster folders to lowercase kebab-case when sorting | Off (preserve original names and Title Case folders) |
 | `--rename-only` | Rename eligible loose files in place to lowercase kebab-case without moving into category folders | Off (sort into folders) |
@@ -82,6 +88,8 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 | `--log-dir <path>` | Directory for write-ahead undo logs | `%USERPROFILE%\.sweep\logs` |
 | `undo` | Reverse the latest non-undone run | Latest active log |
 | `undo --run <id>` | Reverse a specific logged run ID | Latest active log |
+| `undo --list` | Display up to 10 recent logged runs with status, timestamp, action summary, and target folder | - |
+| `undo --dry-run` | Preview items that would be restored for the selected run without modifying disk | - |
 
 ## Smart Sorting
 

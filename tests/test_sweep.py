@@ -397,12 +397,12 @@ class TestSweepV1(unittest.TestCase):
         # Part A: verify sweep.main([]) enters interactive mode when stdin is a TTY,
         # defaults kebab-case to OFF, switches to a custom sandbox folder (2 -> 5),
         # runs guided sort and cancels apply (1 -> no), runs guided sort and applies (1 -> yes),
-        # undoes run 1 (4 -> 1), and exits (5).
+        # undoes run 1 (4 -> 1 -> y), and exits (6).
         inputs = iter([
             "2", "5", str(alt_target),
             "1", "no",
             "1", "yes",
-            "4", "1",
+            "4", "1", "y",
             "6",
         ])
         out_buf = io.StringIO()
@@ -411,7 +411,7 @@ class TestSweepV1(unittest.TestCase):
             mock.patch.object(sweep, "default_targets", return_value=[self.target]),
             mock.patch.object(sweep, "default_rules_path", return_value=DEFAULT_RULES_PATH),
             mock.patch.object(sweep, "default_log_dir", return_value=self.log_dir),
-            mock.patch("builtins.input", side_effect=inputs),
+            mock.patch("builtins.input", side_effect=inputs) as mock_input,
             contextlib.redirect_stdout(out_buf),
         ):
             exit_code = sweep.main([])
@@ -428,6 +428,7 @@ class TestSweepV1(unittest.TestCase):
         self.assertIn("Ext: Images", output)
         self.assertIn("Move cancelled.", output)
         self.assertIn("Apply complete (run ", output)
+        self.assertTrue(any("Restore these items now? (y/n)" in str(call) for call in mock_input.call_args_list))
         self.assertIn("Undo complete for run ", output)
         self.assertEqual(title_file.read_bytes(), b"inv")
         self.assertEqual(ext_file.read_bytes(), b"pic")
@@ -1391,6 +1392,237 @@ class TestSweepV1(unittest.TestCase):
         self.assertIn("Folders and files inside them", inter_out.getvalue())
         self.assertEqual((inter_root / "client-docs" / "invoice-draft.pdf").read_bytes(), b"inter-inner")
         self.assertFalse(inter_inner.exists())
+
+    def test_version_cli_flag_and_fallback(self) -> None:
+        buf = io.StringIO()
+        with mock.patch("importlib.metadata.version", return_value="3.1.4"), contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                sweep.main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(buf.getvalue().strip(), "sweep 3.1.4")
+
+        fallback_buf = io.StringIO()
+        with (
+            mock.patch("importlib.metadata.version", side_effect=sweep.importlib.metadata.PackageNotFoundError),
+            contextlib.redirect_stdout(fallback_buf),
+        ):
+            with self.assertRaises(SystemExit) as fb_ctx:
+                sweep.main(["--version"])
+        self.assertEqual(fb_ctx.exception.code, 0)
+        self.assertEqual(fallback_buf.getvalue().strip(), f"sweep {sweep.FALLBACK_VERSION}")
+
+    def test_wal_rich_metadata_undone_marking_and_descriptive_listing(self) -> None:
+        from datetime import datetime, timezone
+
+        # Run 1: Sort 2 files.
+        f1 = _make_old(self.target / "report.pdf", content=b"pdf")
+        f2 = _make_old(self.target / "photo.png", content=b"png")
+        code_sort = sweep.main([
+            "--apply",
+            "--target", str(self.target),
+            "--rules", str(DEFAULT_RULES_PATH),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(code_sort, 0)
+
+        # Run 2: Batch rename 1 file and 1 folder.
+        rename_dir = self.root / "RenameBox"
+        _make_old(rename_dir / "Draft Notes.TXT", content=b"notes")
+        (rename_dir / "Raw Assets").mkdir()
+        code_rename = sweep.main([
+            "--rename-only", "--rename-folders", "--apply",
+            "--target", str(rename_dir),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(code_rename, 0)
+
+        logs = sorted(self.log_dir.glob("*.json"))
+        self.assertEqual(len(logs), 2)
+        sort_payload = json.loads(logs[0].read_text(encoding="utf-8"))
+        rename_payload = json.loads(logs[1].read_text(encoding="utf-8"))
+
+        self.assertEqual(sort_payload["mode"], "Sort")
+        self.assertFalse(sort_payload["undone"])
+        self.assertEqual(sort_payload["summary"]["file_moves"], 2)
+        self.assertEqual(sort_payload["summary"]["folder_renames"], 0)
+        self.assertEqual(sort_payload["targets"], [str(self.target.resolve(strict=False))])
+
+        self.assertEqual(rename_payload["mode"], "Batch rename")
+        self.assertFalse(rename_payload["undone"])
+        self.assertEqual(rename_payload["summary"]["file_renames"], 1)
+        self.assertEqual(rename_payload["summary"]["folder_renames"], 1)
+
+        # Undo only the batch rename run; verify log is preserved and marked [Undone].
+        undo_code = sweep.main(["undo", "--run", rename_payload["run_id"], "--log-dir", str(self.log_dir)])
+        self.assertEqual(undo_code, 0)
+        self.assertTrue(logs[1].exists())
+        undone_payload = json.loads(logs[1].read_text(encoding="utf-8"))
+        self.assertTrue(undone_payload["undone"])
+        self.assertEqual(undone_payload["status"], "undone")
+
+        # Verify descriptive CLI listing output (`sweep undo --list`) and relative time formatting.
+        list_buf = io.StringIO()
+        with contextlib.redirect_stdout(list_buf):
+            list_code = sweep.main(["undo", "--list", "--log-dir", str(self.log_dir)])
+        self.assertEqual(list_code, 0)
+        list_out = list_buf.getvalue()
+        self.assertIn("[Undone]", list_out)
+        self.assertIn("[Active]", list_out)
+        self.assertIn("Batch rename | 1 file, 1 folder", list_out)
+        self.assertIn("Sort | 2 files moved", list_out)
+        self.assertIn(str(self.target.resolve(strict=False)), list_out)
+        self.assertIn(str(rename_dir.resolve(strict=False)), list_out)
+        self.assertFalse(f1.exists())
+        self.assertFalse(f2.exists())
+
+        fixed_now = datetime(2026, 12, 3, 16, 22, tzinfo=timezone.utc)
+        two_mins_earlier = datetime(2026, 12, 3, 16, 20, tzinfo=timezone.utc)
+        expected_local = two_mins_earlier.astimezone().strftime("%d %b %Y, %H:%M")
+        self.assertEqual(
+            sweep.format_relative_timestamp(two_mins_earlier, now=fixed_now),
+            f"2 mins ago ({expected_local})",
+        )
+
+    def test_legacy_wal_backward_compatibility_and_ten_run_cap(self) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        # Legacy active Sort log without mode, summary, targets, or created_at.
+        legacy_sort = {
+            "run_id": "20260101T100000Z_legacys1",
+            "status": "completed",
+            "entries": [
+                {
+                    "index": 0,
+                    "source": str(self.target / "alpha.pdf"),
+                    "destination": str(self.target / "Documents" / "alpha.pdf"),
+                    "rule": "Ext: Documents",
+                    "status": "committed",
+                },
+                {
+                    "index": 1,
+                    "source": str(self.target / "beta.png"),
+                    "destination": str(self.target / "Images" / "beta.png"),
+                    "rule": "Ext: Images",
+                    "status": "committed",
+                },
+                {
+                    "index": 2,
+                    "source": str(self.target / "skip.lnk"),
+                    "destination": "",
+                    "rule": "-",
+                    "status": "skipped",
+                },
+            ],
+        }
+        # Legacy undone Batch rename log without mode, summary, targets, or undone boolean.
+        legacy_rename = {
+            "run_id": "20260102T110000Z_legacyr2",
+            "status": "undone",
+            "entries": [
+                {
+                    "index": 0,
+                    "source": str(self.root / "Desktop" / "Old Name.txt"),
+                    "destination": str(self.root / "Desktop" / "old-name.txt"),
+                    "rule": "Rename: File",
+                    "entry_type": "file",
+                    "status": "undone",
+                },
+                {
+                    "index": 1,
+                    "source": str(self.root / "Desktop" / "Old Folder"),
+                    "destination": str(self.root / "Desktop" / "old-folder"),
+                    "rule": "Rename: Folder",
+                    "entry_type": "folder",
+                    "status": "undone",
+                },
+            ],
+        }
+        (self.log_dir / "20260101T100000Z_legacys1.json").write_text(json.dumps(legacy_sort), encoding="utf-8")
+        (self.log_dir / "20260102T110000Z_legacyr2.json").write_text(json.dumps(legacy_rename), encoding="utf-8")
+
+        # Add 10 newer logs so total = 12, testing the 10-run display cap without deleting logs.
+        for idx in range(10):
+            rid = f"20260201T0000{idx:02d}Z_newer{idx:02d}"
+            payload = {
+                "run_id": rid,
+                "created_at": f"2026-02-01T00:00:{idx:02d}+00:00",
+                "mode": "Sort",
+                "targets": [str(self.target)],
+                "status": "completed",
+                "undone": False,
+                "summary": {"file_moves": 1, "file_renames": 0, "folder_renames": 0, "skipped": 0, "failed": 0},
+                "entries": [],
+            }
+            (self.log_dir / f"{rid}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        runs = sweep.load_wal_runs(self.log_dir)
+        self.assertEqual(len(runs), 12)
+        capped_text = sweep.format_undo_list(runs, limit=10)
+        self.assertIn("2 older runs not shown; all logs preserved", capped_text)
+        self.assertNotIn("20260101T100000Z_legacys1", capped_text)
+
+        # Directly format only the 2 legacy runs to verify backward-compatible inference.
+        legacy_runs = [r for r in runs if "legacy" in r["run_id"]]
+        legacy_text = sweep.format_undo_list(legacy_runs, limit=10)
+        self.assertIn("[Active]", legacy_text)
+        self.assertIn("Sort | 2 files moved", legacy_text)
+        self.assertIn(str(self.target), legacy_text)
+        self.assertIn("[Undone]", legacy_text)
+        self.assertIn("Batch rename | 1 file, 1 folder", legacy_text)
+        self.assertIn(str(self.root / "Desktop"), legacy_text)
+        self.assertEqual(len(list(self.log_dir.glob("*.json"))), 12)
+
+    def test_undo_dry_run_and_interactive_preview_confirmation(self) -> None:
+        files = [_make_old(self.target / f"doc_{i}.txt", content=f"body-{i}".encode("utf-8")) for i in range(7)]
+        apply_code = sweep.main([
+            "--apply",
+            "--target", str(self.target),
+            "--rules", str(DEFAULT_RULES_PATH),
+            "--log-dir", str(self.log_dir),
+        ])
+        self.assertEqual(apply_code, 0)
+        for f in files:
+            self.assertFalse(f.exists())
+
+        # CLI `sweep undo --dry-run` previews all 7 items without modifying disk or log status.
+        dry_buf = io.StringIO()
+        with contextlib.redirect_stdout(dry_buf):
+            dry_code = sweep.main(["undo", "--dry-run", "--log-dir", str(self.log_dir)])
+        self.assertEqual(dry_code, 0)
+        dry_out = dry_buf.getvalue()
+        self.assertIn("DRY-RUN PREVIEW (no disk changes made)", dry_out)
+        for i in range(7):
+            self.assertIn(f"doc_{i}.txt", dry_out)
+        log_file = next(self.log_dir.glob("*.json"))
+        self.assertFalse(json.loads(log_file.read_text(encoding="utf-8"))["undone"])
+
+        # Interactive Option 4: select run 1, see 5 preview items + "... and 2 more", decline with 'n'.
+        cancel_buf = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["1", "n"])) as mock_cancel_input,
+            contextlib.redirect_stdout(cancel_buf),
+        ):
+            sweep._interactive_undo(self.log_dir)
+        cancel_out = cancel_buf.getvalue()
+        self.assertIn("... and 2 more", cancel_out)
+        self.assertTrue(
+            any("Restore these items now? (y/n)" in str(call) for call in mock_cancel_input.call_args_list)
+        )
+        self.assertIn("Undo cancelled.", cancel_out)
+        self.assertFalse(files[0].exists())
+
+        # Interactive Option 4: select run 1, confirm with 'y', then verify run is [Undone] and cannot re-undo.
+        confirm_buf = io.StringIO()
+        with mock.patch("builtins.input", side_effect=iter(["1", "y"])), contextlib.redirect_stdout(confirm_buf):
+            sweep._interactive_undo(self.log_dir)
+        self.assertIn("Undo complete for run ", confirm_buf.getvalue())
+        for i, f in enumerate(files):
+            self.assertEqual(f.read_bytes(), f"body-{i}".encode("utf-8"))
+
+        reselect_buf = io.StringIO()
+        with mock.patch("builtins.input", side_effect=iter(["1"])), contextlib.redirect_stdout(reselect_buf):
+            sweep._interactive_undo(self.log_dir)
+        self.assertIn("[Undone]", reselect_buf.getvalue())
+        self.assertIn("has already been undone.", reselect_buf.getvalue())
 
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
