@@ -134,8 +134,7 @@ python -m unittest discover -s tests -v
 
 ```text
 file-ish/
-├── AGENTS.md
-├── PROJECT.md
+├── LICENSE
 ├── README.md
 ├── clustering.py
 ├── pyproject.toml

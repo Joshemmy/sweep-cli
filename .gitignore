@@ -5,3 +5,8 @@ docs_check.txt
 *_backup.py
 *_backup.json
 .sweep/
+dist/
+build/
+*.egg-info/
+AGENTS.md
+PROJECT.md
