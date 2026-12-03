@@ -2,6 +2,8 @@
 
 A safe, reversible Windows command-line file organiser built purely with the Python 3.11+ standard library.
 
+<!-- ![Sweep demo](https://raw.githubusercontent.com/Joshemmy/sweep-cli/main/assets/demo.gif) -->
+
 Sweep tidies loose top-level files in your user folders without deleting or overwriting anything. Every run previews the exact move plan first (dry-run by default), records every intent in a write-ahead undo log before moving files, and reverses any run with a single command.
 
 ## Key Principles

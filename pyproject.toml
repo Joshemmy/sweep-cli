@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,26 @@ name = "filesweep"
 version = "3.0.0"
 description = "Safe, reversible Windows command-line file organiser."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Emmanuelaudu" }]
 requires-python = ">=3.11"
 dependencies = []
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/Joshemmy/sweep-cli"
+Repository = "https://github.com/Joshemmy/sweep-cli"
+Issues = "https://github.com/Joshemmy/sweep-cli/issues"
 
 [project.scripts]
 sweep = "sweep:main"
