@@ -1,0 +1,212 @@
+"""Filename-only tokenisation, noise filtering, and cluster discovery for Sweep."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+from typing import Callable
+
+WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+ILLEGAL_NTFS_CHARS = frozenset('<>:"/\\|?*')
+
+STOPWORD_TOKENS = frozenset({
+    "a", "an", "and", "as", "at", "by", "com", "d", "edu", "for", "from",
+    "gov", "http", "https", "in", "info", "io", "is", "it", "net", "of",
+    "on", "or", "org", "s", "the", "to", "with", "www",
+})
+MEDIA_RELEASE_TOKENS = frozenset({
+    "480p", "720p", "1080p", "2160p", "4k", "aac", "ac3", "bdrip", "bluray",
+    "dvdrip", "flac", "h264", "h265", "hdrip", "hdtv", "hevc", "mkv", "mp3",
+    "mp4", "webrip", "x264", "x265",
+})
+VERSION_COPY_TOKENS = frozenset({
+    "backup", "bak", "copy", "draft", "edited", "final", "new", "old", "rev",
+    "temp", "tmp", "update", "updated",
+})
+GENERIC_DOC_CAPTURE_TOKENS = frozenset({
+    "aud", "audio", "clip", "clips", "desktop", "doc", "docs", "document",
+    "documents", "dsc", "file", "files", "idea", "ideas", "image", "images",
+    "img", "note", "notes", "paper", "prompt", "prompts", "pxl", "recording",
+    "scan", "scanned", "screen", "screenshot", "screenshots", "untitled",
+    "vid", "video", "whatsapp",
+})
+NOISE_TOKENS = (
+    STOPWORD_TOKENS
+    | MEDIA_RELEASE_TOKENS
+    | VERSION_COPY_TOKENS
+    | GENERIC_DOC_CAPTURE_TOKENS
+)
+
+_EPISODE_RE = re.compile(r"^s\d{2}e\d{2}$", re.IGNORECASE)
+_VERSION_RE = re.compile(r"^v\d+$", re.IGNORECASE)
+_REV_RE = re.compile(r"^rev\d+$", re.IGNORECASE)
+_ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)$", re.IGNORECASE)
+_TIME_MERIDIEM_RE = re.compile(r"^\d{1,2}(?:am|pm)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CandidateCluster:
+    """Auto-discovered filename cluster scoped to one target folder."""
+
+    target: Path
+    label: str
+    keywords: tuple[str, ...]
+    item_indices: tuple[int, ...]
+    sample_names: tuple[str, ...]
+
+
+def validate_folder_name(name: str, field_name: str = "folder") -> str:
+    """Validate and return a safe Windows/NTFS folder name."""
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"Invalid {field_name} name: {name!r}")
+    if name != name.strip(" ."):
+        raise ValueError(f"Invalid {field_name} name (leading/trailing space or dot): {name!r}")
+    if ".." in name:
+        raise ValueError(f"Invalid {field_name} name (parent reference): {name!r}")
+    if any(ord(ch) < 32 or ch in ILLEGAL_NTFS_CHARS for ch in name):
+        raise ValueError(f"Invalid {field_name} name (illegal NTFS character): {name!r}")
+    stem = name.split(".", 1)[0].upper()
+    if stem in WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"Invalid {field_name} name (Windows reserved device name): {name!r}")
+    return name
+
+
+def is_noise_token(token: str) -> bool:
+    """Return True if a lowercase token is generic noise, numeric, or a tag."""
+    low = token.lower()
+    if not low or low.isdigit() or low in NOISE_TOKENS:
+        return True
+    return bool(
+        _EPISODE_RE.match(low)
+        or _VERSION_RE.match(low)
+        or _REV_RE.match(low)
+        or _ORDINAL_RE.match(low)
+        or _TIME_MERIDIEM_RE.match(low)
+    )
+
+
+def tokenise_stem(stem: str) -> list[str]:
+    """Split a filename stem on non-alphanumeric separators and drop noise."""
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", stem)
+    return [tok.lower() for tok in raw_tokens if not is_noise_token(tok)]
+
+
+def _format_cluster_label(tokens: tuple[str, ...]) -> str:
+    """Format cluster tokens into a Title Case folder label."""
+    return " ".join(tok.upper() if len(tok) <= 2 else tok.capitalize() for tok in tokens)
+
+
+def discover_clusters(
+    items: list[dict],
+    min_files: int = 3,
+    max_samples: int = 3,
+) -> list[CandidateCluster]:
+    """Discover per-target 1- or 2-token clusters from planned items only."""
+    by_target: dict[str, tuple[Path, list[tuple[int, str, list[str]]]]] = {}
+    for idx, item in enumerate(items):
+        if item.get("status") != "planned":
+            continue
+        if str(item.get("rule", "")).startswith("Title: "):
+            continue
+        src = Path(item["source"])
+        tokens = tokenise_stem(src.stem)
+        if not tokens:
+            continue
+        target = src.parent
+        t_key = os.path.normcase(str(target)).casefold()
+        if t_key not in by_target:
+            by_target[t_key] = (target, [])
+        by_target[t_key][1].append((idx, src.name, tokens))
+
+    clusters: list[CandidateCluster] = []
+    for target, entries in by_target.values():
+        two_tok_groups: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
+        one_tok_groups: dict[tuple[str], list[tuple[int, str]]] = defaultdict(list)
+        for idx, name, tokens in entries:
+            one_tok_groups[(tokens[0],)].append((idx, name))
+            if len(tokens) >= 2:
+                two_tok_groups[(tokens[0], tokens[1])].append((idx, name))
+
+        covered_sets: set[frozenset[int]] = set()
+        candidates: list[tuple[tuple[str, ...], list[tuple[int, str]]]] = []
+        for kw_pair, group in sorted(two_tok_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(group) >= min_files:
+                candidates.append((kw_pair, group))
+                covered_sets.add(frozenset(idx for idx, _ in group))
+        for kw_single, group in sorted(one_tok_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            if len(group) >= min_files:
+                idx_set = frozenset(idx for idx, _ in group)
+                if idx_set in covered_sets:
+                    continue
+                candidates.append((kw_single, group))
+
+        for kw_tuple, group in candidates:
+            label = _format_cluster_label(kw_tuple)
+            try:
+                validate_folder_name(label, "cluster")
+            except ValueError:
+                continue
+            clusters.append(
+                CandidateCluster(
+                    target=target,
+                    label=label,
+                    keywords=kw_tuple,
+                    item_indices=tuple(idx for idx, _ in group),
+                    sample_names=tuple(name for _, name in group[:max_samples]),
+                )
+            )
+
+    clusters.sort(key=lambda c: (-len(c.item_indices), os.path.normcase(str(c.target)), c.label.casefold()))
+    return clusters
+
+
+def apply_clusters_to_plan(
+    items: list[dict],
+    approved_clusters: list[CandidateCluster],
+    resolve_collision_fn: Callable[[Path, set[str]], Path],
+) -> list[dict]:
+    """Apply approved clusters to planned items and recalculate all collisions."""
+    if not approved_clusters:
+        return items
+
+    ordered = sorted(approved_clusters, key=lambda c: (-len(c.keywords), -len(c.item_indices)))
+    assigned: dict[int, CandidateCluster] = {}
+    for cluster in ordered:
+        c_tkey = os.path.normcase(str(cluster.target)).casefold()
+        for idx in cluster.item_indices:
+            if idx in assigned or not (0 <= idx < len(items)):
+                continue
+            item = items[idx]
+            if item.get("status") != "planned":
+                continue
+            if str(item.get("rule", "")).startswith("Title: "):
+                continue
+            if os.path.normcase(str(Path(item["source"]).parent)).casefold() != c_tkey:
+                continue
+            assigned[idx] = cluster
+
+    for idx, cluster in assigned.items():
+        items[idx]["category"] = cluster.label
+        items[idx]["rule"] = f"Cluster: {cluster.label}"
+
+    canonical_folders: dict[tuple[str, str], str] = {}
+    reserved: set[str] = set()
+    for item in items:
+        if item.get("status") != "planned":
+            continue
+        src = Path(item["source"])
+        target = src.parent
+        t_key = os.path.normcase(str(target)).casefold()
+        raw_cat = str(item.get("category") or "Other")
+        folder_key = (t_key, raw_cat.casefold())
+        canonical_cat = canonical_folders.setdefault(folder_key, raw_cat)
+        item["category"] = canonical_cat
+        item["destination"] = str(resolve_collision_fn(target / canonical_cat / src.name, reserved))
+    return items

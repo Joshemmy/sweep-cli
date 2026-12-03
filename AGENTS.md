@@ -25,3 +25,8 @@ You are building **Sweep**, a Windows command-line file organiser written in Pyt
 * Never test `--apply` or `undo` against real user folders during development.
 * Build and run an automated `unittest` suite inside a temporary sandbox directory covering: dry-run immutability, rule ordering, collision renaming, 24-hour exclusion, `.lnk` and partial download exclusion, locked-file skipping, and full `undo` restoration (including simulated mid-run crash recovery).
 * Report any failing test or unhandled Windows edge case plainly before claiming completion.
+
+## Git Rules
+* Never run `git add .` or `git push`.
+* Never commit directly to `main` without explicit user approval.
+* After all tests pass, run `git status` and `git diff --stat`, then present the exact list of changed files and a suggested `git add <files>` + `git commit` command for the user to run.

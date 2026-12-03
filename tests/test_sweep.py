@@ -17,6 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import sweep  # noqa: E402
+import clustering  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RULES_PATH = REPO_ROOT / "rules.json"
@@ -395,14 +396,14 @@ class TestSweepV1(unittest.TestCase):
 
         # Part A: verify sweep.main([]) enters interactive mode when stdin is a TTY,
         # switches to a custom sandbox folder (4 -> 5), previews (1), cancels apply (2 -> no),
-        # confirms apply (2 -> yes), undoes run 1 (3 -> 1), and exits (5).
+        # confirms apply (2 -> yes), undoes run 1 (3 -> 1), and exits (6).
         inputs = iter([
             "4", "5", str(alt_target),
             "1",
             "2", "no",
             "2", "yes",
             "3", "1",
-            "5",
+            "6",
         ])
         out_buf = io.StringIO()
         with (
@@ -418,7 +419,7 @@ class TestSweepV1(unittest.TestCase):
         output = out_buf.getvalue()
         self.assertEqual(exit_code, 0)
         self.assertIn("=== Sweep v2 Interactive Mode ===", output)
-        self.assertIn(".pdf: 1, .png: 1, .lnk: 1", output)
+        self.assertIn("File types: .lnk: 1, .pdf: 1, .png: 1", output)
         self.assertIn("Loose files found: 2 planned, 1 skipped", output)
         self.assertIn("Title: Receipts", output)
         self.assertIn("Ext: Images", output)
@@ -431,7 +432,7 @@ class TestSweepV1(unittest.TestCase):
         # Part B: verify initial extension breakdown when sandbox target is active at startup.
         buf_b = io.StringIO()
         with (
-            mock.patch("builtins.input", side_effect=iter(["5"])),
+            mock.patch("builtins.input", side_effect=iter(["6"])),
             contextlib.redirect_stdout(buf_b),
         ):
             code_b = sweep.run_interactive(
@@ -455,14 +456,201 @@ class TestSweepV1(unittest.TestCase):
         self.assertIn("DRY-RUN PREVIEW", output)
         self.assertNotIn("Choose an option:", output)
 
+    def test_folder_name_validation_rejects_reserved_and_illegal_ntfs_names(self) -> None:
+        invalid_names = [
+            "", "   ", ".", "..", "foo..bar", " leading", "trailing ", ".leadingdot",
+            "trailingdot.", "bad<name", "bad>name", "bad:name", 'bad"name',
+            "bad|name", "bad?name", "bad*name", "bad/name", "bad\\name",
+            "ctrl\x01char", "CON", "prn", "Aux", "nul", "com1", "COM9", "lpt1", "LPT9",
+            "con.bucket",
+        ]
+        for bad in invalid_names:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                sweep._validate_folder_name(bad, "bucket")
+        self.assertEqual(sweep._validate_folder_name("Cobalt Atlas", "bucket"), "Cobalt Atlas")
+
+    def test_case_insensitive_collision_canonicalisation_on_ntfs(self) -> None:
+        reserved: set[str] = set()
+        first = sweep.resolve_collision(self.target / "Projects" / "plan.pdf", reserved)
+        second = sweep.resolve_collision(self.target / "projects" / "PLAN.PDF", reserved)
+        self.assertEqual(first, self.target / "Projects" / "plan.pdf")
+        self.assertEqual(second.name, "PLAN (1).PDF")
+
+        custom_rules_path = self.root / "case_rules.json"
+        custom_rules_path.write_text(json.dumps({
+            "title_rules": [
+                {"bucket": "Acme", "keywords": ["alpha"]},
+                {"bucket": "acme", "keywords": ["beta"]},
+            ],
+            "rules": [{"category": "Other", "extensions": ["*"]}],
+        }), encoding="utf-8")
+        _make_old(self.target / "alpha_doc.txt")
+        _make_old(self.target / "beta_doc.txt")
+        items, _ = sweep.build_plan([self.target], sweep.load_rules(custom_rules_path), allow_temp_sandbox=True)
+        self.assertEqual([item["category"] for item in items], ["Acme", "Acme"])
+
+    def test_clustering_noise_filtering_and_three_file_threshold(self) -> None:
+        # Pure noise tokens and <3 occurrences must not produce clusters.
+        noise_files = [
+            "final_copy_v1_2026.pdf",
+            "whatsapp_screenshot_v2_and_final.pdf",
+            "document_notes_updated_copy_v3.pdf",
+            "clip_480p_x265_hevc_webrip_s01e01.mkv",
+            "clip_720p_x264_bluray_hdtv_s01e02.mkv",
+            "clip_1080p_x265_hevc_final_s01e03.mkv",
+            "paironly_a.txt",
+            "paironly_b.txt",
+            "uber_receipt_jan.pdf",
+            "uber_receipt_feb.pdf",
+            "uber_receipt_mar.pdf",
+        ]
+        for name in noise_files:
+            _make_old(self.target / name)
+
+        # Cross-target separation: 2 in target, 1 in second target must stay below 3.
+        second_target = self.root / "Documents"
+        _make_old(self.target / "crossbox_1.pdf")
+        _make_old(self.target / "crossbox_2.pdf")
+        _make_old(second_target / "crossbox_3.pdf")
+
+        # Valid 2-token cluster (3 files) and 1-token cluster (3 files).
+        for suffix in ("a.pdf", "b.docx", "c.txt"):
+            _make_old(self.target / f"cobalt_atlas_v1_{suffix}")
+            _make_old(self.target / f"final_orion_{suffix}")
+
+        items, _ = sweep.build_plan([self.target, second_target], self.rules, allow_temp_sandbox=True)
+        clusters = clustering.discover_clusters(items)
+        labels = [(c.label, len(c.item_indices)) for c in clusters]
+        self.assertEqual(labels, [("Cobalt Atlas", 3), ("Orion", 3)])
+
+    def test_clustering_post_build_plan_safety_isolation(self) -> None:
+        # <24h files, partials, and project-safe folders must never be clustered.
+        for idx in range(3):
+            _make_old(self.target / f"recent_topic_{idx}.pdf", age_hours=1.0)
+            _make_old(self.target / f"partial_topic_{idx}.tmp", age_hours=48.0)
+
+        project_dir = self.root / "ProjectRepo"
+        (project_dir / ".git").mkdir(parents=True)
+        for idx in range(3):
+            _make_old(project_dir / f"repo_asset_{idx}.png", age_hours=48.0)
+
+        items, _ = sweep.build_plan([self.target, project_dir], self.rules, allow_temp_sandbox=True)
+        with mock.patch("builtins.open", side_effect=AssertionError("Must not open files")):
+            clusters = clustering.discover_clusters(items)
+        self.assertEqual(clusters, [])
+
+    def test_cluster_approval_collision_recalculation_and_wal_undo(self) -> None:
+        existing = _make_old(self.target / "Orion" / "orion_spec.pdf", content=b"existing")
+        f1 = _make_old(self.target / "orion_spec.pdf", content=b"new-spec")
+        f2 = _make_old(self.target / "orion_budget.xlsx", content=b"budget")
+        f3 = _make_old(self.target / "orion_plan.txt", content=b"plan")
+
+        items, _ = sweep.build_plan([self.target], self.rules, allow_temp_sandbox=True)
+        clusters = clustering.discover_clusters(items)
+        self.assertEqual([c.label for c in clusters], ["Orion"])
+
+        clustering.apply_clusters_to_plan(items, clusters, sweep.resolve_collision)
+        by_src = {Path(item["source"]).name: item for item in items}
+        self.assertEqual(by_src["orion_spec.pdf"]["rule"], "Cluster: Orion")
+        self.assertEqual(Path(by_src["orion_spec.pdf"]["destination"]).name, "orion_spec (1).pdf")
+        self.assertEqual(by_src["orion_budget.xlsx"]["category"], "Orion")
+
+        run_id, summary = sweep.apply_plan(items, [self.target], DEFAULT_RULES_PATH, self.log_dir)
+        self.assertIsNotNone(run_id)
+        self.assertEqual(summary, {"committed": 3, "skipped": 0, "failed": 0})
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertEqual((self.target / "Orion" / "orion_spec (1).pdf").read_bytes(), b"new-spec")
+
+        _, undo_summary = sweep.undo_run(self.log_dir, run_id)
+        self.assertEqual(undo_summary["restored"], 3)
+        self.assertEqual(f1.read_bytes(), b"new-spec")
+        self.assertEqual(f2.read_bytes(), b"budget")
+        self.assertEqual(f3.read_bytes(), b"plan")
+        self.assertEqual(existing.read_bytes(), b"existing")
+
+    def test_interactive_cluster_review_and_optional_rules_save(self) -> None:
+        sandbox_rules = self.root / "rules.json"
+        sandbox_rules.write_text(DEFAULT_RULES_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        initial_rules_text = sandbox_rules.read_text(encoding="utf-8")
+
+        f1 = _make_old(self.target / "cobalt_atlas_one.pdf", content=b"1")
+        f2 = _make_old(self.target / "cobalt_atlas_two.docx", content=b"2")
+        f3 = _make_old(self.target / "cobalt_atlas_three.txt", content=b"3")
+
+        # Approve cluster for session only (answer 'n' to saving), preview (1), then apply (2 -> yes).
+        out_a = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["5", "1", "n", "1", "2", "yes", "6"])),
+            contextlib.redirect_stdout(out_a),
+        ):
+            code_a = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
+
+        self.assertEqual(code_a, 0)
+        self.assertIn("Auto-discovered clusters: 1 available", out_a.getvalue())
+        self.assertIn("Cluster: Cobalt Atlas", out_a.getvalue())
+        self.assertEqual(sandbox_rules.read_text(encoding="utf-8"), initial_rules_text)
+        self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_one.pdf").exists())
+        self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_two.docx").exists())
+        self.assertTrue((self.target / "Cobalt Atlas" / "cobalt_atlas_three.txt").exists())
+
+        # Undo, then re-run and confirm saving cluster permanently to sandbox rules.json.
+        sweep.undo_run(self.log_dir)
+        out_b = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["5", "1", "yes", "6"])),
+            contextlib.redirect_stdout(out_b),
+        ):
+            code_b = sweep.run_interactive([self.target], sandbox_rules, self.log_dir, allow_temp_sandbox=True)
+
+        self.assertEqual(code_b, 0)
+        self.assertIn("Saved rule(s) to", out_b.getvalue())
+        saved_data = json.loads(sandbox_rules.read_text(encoding="utf-8"))
+        self.assertTrue(
+            any(r["bucket"] == "Cobalt Atlas" and r["keywords"] == ["cobalt atlas"] for r in saved_data["title_rules"])
+        )
+        # Verify saved multi-word title_rule matches future hyphen/underscore variants.
+        _make_old(self.target / "cobalt-atlas-four.pdf")
+        new_items, _ = sweep.build_plan([self.target], sweep.load_rules(sandbox_rules), allow_temp_sandbox=True)
+        by_name = {Path(i["source"]).name: i for i in new_items}
+        self.assertEqual(by_name["cobalt-atlas-four.pdf"]["rule"], "Title: Cobalt Atlas")
+        self.assertTrue(f1.exists() and f2.exists() and f3.exists())
+
+    def test_interactive_helpers_handle_eof_cleanly(self) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        (self.log_dir / "20260101T000000Z_abc12345.json").write_text(
+            json.dumps({"run_id": "20260101T000000Z_abc12345", "status": "completed", "entries": []}),
+            encoding="utf-8",
+        )
+        cluster = clustering.CandidateCluster(
+            target=self.target,
+            label="Test",
+            keywords=("test",),
+            item_indices=(0,),
+            sample_names=("test_1.txt",),
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with mock.patch("builtins.input", side_effect=EOFError):
+                sweep._interactive_undo(self.log_dir)
+                t_res, a_res = sweep._interactive_change_target([self.target], True)
+                sweep._interactive_review_clusters([cluster], set(), DEFAULT_RULES_PATH)
+            with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
+                sweep._interactive_undo(self.log_dir)
+        self.assertEqual((t_res, a_res), ([self.target], True))
+        self.assertIn("Undo cancelled.", out.getvalue())
+        self.assertIn("Target change cancelled.", out.getvalue())
+        self.assertIn("Cluster review cancelled.", out.getvalue())
+
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
+        clustering_src = (REPO_ROOT / "clustering.py").read_text(encoding="utf-8")
         rules_src = DEFAULT_RULES_PATH.read_text(encoding="utf-8")
         tests_src = Path(__file__).read_text(encoding="utf-8")
 
-        for forbidden in ("unlink(", "rmdir(", "rmtree("):
-            self.assertNotIn(forbidden, sweep_src)
-        for content in (sweep_src, rules_src, tests_src):
+        for source in (sweep_src, clustering_src):
+            for forbidden in ("unlink(", "rmdir(", "rmtree("):
+                self.assertNotIn(forbidden, source)
+        for content in (sweep_src, clustering_src, rules_src, tests_src):
             self.assertNotIn("\u2014", content)
             self.assertNotIn("\u2192", content)
 

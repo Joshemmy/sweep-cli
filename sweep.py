@@ -17,6 +17,13 @@ import sys
 import tempfile
 import uuid
 
+from clustering import (
+    CandidateCluster,
+    apply_clusters_to_plan,
+    discover_clusters,
+    validate_folder_name,
+)
+
 SHORTCUT_EXTENSIONS = frozenset({".lnk", ".url", ".ini"})
 EXCLUDED_EXTENSIONS = SHORTCUT_EXTENSIONS | frozenset({".rdp", ".key", ".pem"})
 PARTIAL_EXTENSIONS = frozenset({".crdownload", ".part", ".tmp", ".opdownload"})
@@ -160,10 +167,11 @@ class RuleSet:
 
 
 def _validate_folder_name(name: str, field_name: str) -> str:
-    cleaned = name.strip()
-    if not cleaned or any(sep in cleaned for sep in ("/", "\\", "..")):
-        raise ValueError(f"Invalid {field_name} name in rules.json: {name!r}")
-    return cleaned
+    return validate_folder_name(name, field_name)
+
+
+def _collision_key(path: Path) -> str:
+    return os.path.normcase(str(path)).casefold()
 
 
 def load_rules(rules_path: Path) -> RuleSet:
@@ -182,9 +190,10 @@ def load_rules(rules_path: Path) -> RuleSet:
         bucket = _validate_folder_name(str(item.get("bucket", item.get("category", ""))), "bucket")
         patterns = []
         for kw in item.get("keywords", []):
-            token = str(kw).strip().lower()
-            if token:
-                patterns.append(re.compile(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", re.IGNORECASE))
+            parts = [re.escape(part) for part in str(kw).strip().lower().split() if part]
+            if parts:
+                expr = r"[^a-z0-9]+".join(parts)
+                patterns.append(re.compile(rf"(?<![a-z0-9]){expr}(?![a-z0-9])", re.IGNORECASE))
         title_rules.append((bucket, patterns))
 
     ext_rules: list[tuple[str, list[str]]] = []
@@ -220,10 +229,10 @@ def resolve_collision(dest: Path, reserved: set[str]) -> Path:
     """Return a non-colliding destination path using Windows-style numbering."""
     candidate = dest
     counter = 1
-    while candidate.exists() or os.path.normcase(str(candidate)) in reserved:
+    while candidate.exists() or _collision_key(candidate) in reserved:
         candidate = dest.with_name(f"{dest.stem} ({counter}){dest.suffix}")
         counter += 1
-    reserved.add(os.path.normcase(str(candidate)))
+    reserved.add(_collision_key(candidate))
     return candidate
 
 
@@ -250,6 +259,7 @@ def _evaluate_entry(
     reserved: set[str],
     project_marker: str | None,
     allow_temp_subdir: bool,
+    canonical_folders: dict[tuple[str, str], str] | None = None,
 ) -> dict | None:
     """Evaluate one top-level entry and return a plan record, or None for folders."""
     if entry.is_dir(follow_symlinks=False):
@@ -285,6 +295,10 @@ def _evaluate_entry(
     if category is None:
         return _skip_record(src, "No matching rule")
 
+    if canonical_folders is not None:
+        folder_key = (_collision_key(target), category.casefold())
+        category = canonical_folders.setdefault(folder_key, category)
+
     planned_dest = resolve_collision(target / category / src.name, reserved)
     return {
         "source": str(src), "destination": str(planned_dest),
@@ -301,6 +315,7 @@ def build_plan(
     """Scan top-level files across targets and return plan items and notices."""
     current_ts = now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp()
     reserved: set[str] = set()
+    canonical_folders: dict[tuple[str, str], str] = {}
     items: list[dict] = []
     notices: list[str] = []
 
@@ -320,7 +335,10 @@ def build_plan(
             notices.append(f"Unable to read folder {target}: {exc}")
             continue
         for entry in entries:
-            rec = _evaluate_entry(entry, target, rules, current_ts, reserved, marker, allow_temp_sandbox)
+            rec = _evaluate_entry(
+                entry, target, rules, current_ts, reserved,
+                marker, allow_temp_sandbox, canonical_folders,
+            )
             if rec is not None:
                 items.append(rec)
     return items, notices
@@ -495,7 +513,11 @@ def _summarise_loose_files(items: list[dict]) -> tuple[list[tuple[str, int]], in
 
 
 def _print_interactive_header(
-    targets: list[Path], items: list[dict], notices: list[str]
+    targets: list[Path],
+    items: list[dict],
+    notices: list[str],
+    cluster_count: int = 0,
+    approved_count: int = 0,
 ) -> None:
     """Display target folders, loose file breakdown, and numbered menu."""
     ext_counts, planned, skipped = _summarise_loose_files(items)
@@ -510,12 +532,15 @@ def _print_interactive_header(
     breakdown = ", ".join(f"{ext}: {cnt}" for ext, cnt in ext_counts) if ext_counts else "none"
     print(f"\nLoose files found: {planned} planned, {skipped} skipped")
     print(f"File types: {breakdown}")
+    if cluster_count:
+        print(f"Auto-discovered clusters: {cluster_count} available ({approved_count} approved)")
     print("\nChoose an option:")
     print("  1. Preview full move plan")
     print("  2. Apply move plan")
     print("  3. Undo a previous run")
     print("  4. Change target folder")
-    print("  5. Exit")
+    print("  5. Review auto-discovered clusters")
+    print("  6. Exit")
 
 
 def _interactive_undo(log_dir: Path) -> None:
@@ -543,7 +568,11 @@ def _interactive_undo(log_dir: Path) -> None:
     for idx, (rid, status, count, created) in enumerate(recent, start=1):
         print(f"  {idx}. {rid} [{status}] ({count} moves, {created})")
     print("  0. Cancel")
-    choice = input("Select a run number to undo: ").strip()
+    try:
+        choice = input("Select a run number to undo: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nUndo cancelled.")
+        return
     if choice in {"", "0"}:
         print("Undo cancelled.")
         return
@@ -571,7 +600,11 @@ def _interactive_change_target(
     print("  4. All defaults (Downloads, Desktop, Documents)")
     print("  5. Custom path")
     print("  0. Cancel")
-    choice = input("Select option: ").strip()
+    try:
+        choice = input("Select option: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nTarget change cancelled.")
+        return current_targets, current_allow_temp
     presets = {
         "1": [profile / "Downloads"],
         "2": [profile / "Desktop"],
@@ -581,7 +614,11 @@ def _interactive_change_target(
     if choice in presets:
         return presets[choice], False
     if choice == "5":
-        raw_path = input("Enter folder path: ").strip().strip('"')
+        try:
+            raw_path = input("Enter folder path: ").strip().strip('"')
+        except (EOFError, KeyboardInterrupt):
+            print("\nTarget change cancelled.")
+            return current_targets, current_allow_temp
         if not raw_path:
             print("No path entered.")
             return current_targets, current_allow_temp
@@ -598,6 +635,109 @@ def _interactive_change_target(
     return current_targets, current_allow_temp
 
 
+def save_clusters_to_rules(rules_path: Path, clusters: list[CandidateCluster]) -> list[str]:
+    """Atomically append approved clusters as title_rules in rules.json."""
+    if not clusters:
+        return []
+    data = json.loads(rules_path.read_text(encoding="utf-8"))
+    title_rules = data.get("title_rules")
+    if title_rules is None:
+        title_rules = []
+        data["title_rules"] = title_rules
+    if not isinstance(title_rules, list):
+        raise ValueError("rules.json 'title_rules' must be a list.")
+
+    saved_labels: list[str] = []
+    for cluster in clusters:
+        bucket = _validate_folder_name(cluster.label, "bucket")
+        keyword_phrase = " ".join(cluster.keywords).lower()
+        existing = next(
+            (entry for entry in title_rules
+             if str(entry.get("bucket", entry.get("category", ""))).casefold() == bucket.casefold()),
+            None,
+        )
+        if existing is not None:
+            kws = [str(k).lower() for k in existing.get("keywords", [])]
+            if keyword_phrase not in kws:
+                existing.setdefault("keywords", []).append(keyword_phrase)
+                saved_labels.append(bucket)
+        else:
+            title_rules.append({"bucket": bucket, "keywords": [keyword_phrase]})
+            saved_labels.append(bucket)
+
+    if saved_labels:
+        write_json_atomic(rules_path, data)
+    return saved_labels
+
+
+def _cluster_key(cluster: CandidateCluster) -> tuple[str, tuple[str, ...]]:
+    return (_collision_key(cluster.target), cluster.keywords)
+
+
+def _interactive_review_clusters(
+    discovered: list[CandidateCluster],
+    approved_keys: set[tuple[str, tuple[str, ...]]],
+    rules_path: Path,
+) -> None:
+    """Display candidate clusters and let the user approve or save them."""
+    if not discovered:
+        print("\nNo auto-discovered clusters (3+ matching planned files) found.")
+        return
+
+    print("\nAuto-discovered clusters:")
+    for idx, cluster in enumerate(discovered, start=1):
+        status = " [approved]" if _cluster_key(cluster) in approved_keys else ""
+        samples = ", ".join(cluster.sample_names)
+        print(
+            f"  {idx}. {cluster.label} ({len(cluster.item_indices)} files in "
+            f"{cluster.target.name}){status}: {samples}"
+        )
+    print("  0. Cancel")
+    try:
+        raw = input("Enter cluster number(s) to approve (e.g. 1,2 or 'all'): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCluster review cancelled.")
+        return
+    if raw in {"", "0"}:
+        print("Cluster review cancelled.")
+        return
+
+    selected: list[CandidateCluster] = []
+    if raw == "all":
+        selected = list(discovered)
+    else:
+        tokens = [part.strip() for part in raw.split(",") if part.strip()]
+        seen_idx: set[int] = set()
+        for tok in tokens:
+            if not tok.isdigit() or not (1 <= int(tok) <= len(discovered)):
+                print(f"Invalid selection: {tok}")
+                return
+            num = int(tok)
+            if num not in seen_idx:
+                seen_idx.add(num)
+                selected.append(discovered[num - 1])
+
+    for cluster in selected:
+        approved_keys.add(_cluster_key(cluster))
+    print(f"Approved {len(selected)} cluster(s) for this session.")
+
+    try:
+        save_ans = input("Save approved cluster(s) as permanent rules in rules.json? (y/n): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nSkipped saving to rules.json.")
+        return
+    if save_ans in {"y", "yes"}:
+        try:
+            saved = save_clusters_to_rules(rules_path, selected)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"Unable to save rules to {rules_path}: {exc}")
+            return
+        if saved:
+            print(f"Saved rule(s) to {rules_path}: {', '.join(saved)}")
+        else:
+            print("Selected cluster rule(s) already exist in rules.json.")
+
+
 def run_interactive(
     targets: list[Path],
     rules_path: Path,
@@ -607,6 +747,7 @@ def run_interactive(
     """Run the numbered interactive terminal menu loop."""
     current_targets = list(targets)
     allow_temp = allow_temp_sandbox
+    approved_keys: set[tuple[str, tuple[str, ...]]] = set()
     while True:
         try:
             rules = load_rules(rules_path)
@@ -615,9 +756,17 @@ def run_interactive(
             return 1
 
         items, notices = build_plan(current_targets, rules, allow_temp_sandbox=allow_temp)
-        _print_interactive_header(current_targets, items, notices)
+        discovered = discover_clusters(items)
+        active_clusters = [c for c in discovered if _cluster_key(c) in approved_keys]
+        if active_clusters:
+            apply_clusters_to_plan(items, active_clusters, resolve_collision)
+
+        _print_interactive_header(
+            current_targets, items, notices,
+            cluster_count=len(discovered), approved_count=len(active_clusters),
+        )
         try:
-            choice = input("Enter choice (1-5): ").strip()
+            choice = input("Enter choice (1-6): ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting Sweep.")
             return 0
@@ -641,6 +790,7 @@ def run_interactive(
                 print("Move cancelled.")
                 continue
             run_id, summary = apply_plan(items, current_targets, rules_path, log_dir)
+            approved_keys.clear()
             if run_id is None:
                 print("No files moved.")
             else:
@@ -650,20 +800,19 @@ def run_interactive(
                 )
                 print(f"Undo log saved to: {log_dir / f'{run_id}.json'}")
         elif choice == "3":
-            try:
-                _interactive_undo(log_dir)
-            except (EOFError, KeyboardInterrupt):
-                print("\nUndo cancelled.")
+            _interactive_undo(log_dir)
         elif choice == "4":
-            try:
-                current_targets, allow_temp = _interactive_change_target(current_targets, allow_temp)
-            except (EOFError, KeyboardInterrupt):
-                print("\nTarget change cancelled.")
+            new_targets, new_allow = _interactive_change_target(current_targets, allow_temp)
+            if new_targets != current_targets or new_allow != allow_temp:
+                approved_keys.clear()
+            current_targets, allow_temp = new_targets, new_allow
         elif choice == "5":
+            _interactive_review_clusters(discovered, approved_keys, rules_path)
+        elif choice == "6":
             print("Goodbye.")
             return 0
         else:
-            print("Invalid choice. Please enter a number from 1 to 5.")
+            print("Invalid choice. Please enter a number from 1 to 6.")
 
 
 def build_parser() -> argparse.ArgumentParser:
