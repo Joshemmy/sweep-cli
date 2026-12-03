@@ -133,7 +133,7 @@ python -m unittest discover -s tests -v
 ## Project Layout
 
 ```text
-file-ish/
+sweep-cli/
 ├── LICENSE
 ├── README.md
 ├── clustering.py
