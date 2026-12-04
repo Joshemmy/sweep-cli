@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import importlib.resources
 import io
 import json
 import os
@@ -16,11 +18,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import sweep  # noqa: E402
-import clustering  # noqa: E402
+from filesweep import clustering  # noqa: E402
+from filesweep import sweep  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_RULES_PATH = REPO_ROOT / "rules.json"
+PACKAGE_DIR = REPO_ROOT / "filesweep"
+DEFAULT_RULES_PATH = PACKAGE_DIR / "rules.json"
 
 
 def _make_old(path: Path, age_hours: float = 48.0, content: bytes = b"data") -> Path:
@@ -906,6 +909,56 @@ class TestSweepV1(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Title: Receipts", buf.getvalue())
 
+    def test_bundled_rules_load_via_importlib_resources_without_rules_flag(self) -> None:
+        _make_old(self.target / "acme_receipt.pdf")
+        _make_old(self.target / "snapshot.png")
+        real_files = importlib.resources.files
+        buf = io.StringIO()
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with (
+                mock.patch("importlib.resources.files", wraps=real_files) as mock_files,
+                contextlib.redirect_stdout(buf),
+            ):
+                code = sweep.main(["--target", str(self.target), "--log-dir", str(self.log_dir)])
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(code, 0)
+        mock_files.assert_called_once_with("filesweep")
+        self.assertIn("Title: Receipts", buf.getvalue())
+        self.assertIn("Ext: Images", buf.getvalue())
+
+    def test_embedded_default_rules_fallback_when_rules_json_unavailable(self) -> None:
+        bundled_json = json.loads(DEFAULT_RULES_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(sweep.DEFAULT_RULES_DATA, bundled_json)
+
+        _make_old(self.target / "acme_receipt.pdf")
+        _make_old(self.target / "snapshot.png")
+        buf = io.StringIO()
+        with (
+            mock.patch(
+                "importlib.resources.files",
+                side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory", "rules.json"),
+            ),
+            contextlib.redirect_stdout(buf),
+        ):
+            code = sweep.main(["--target", str(self.target), "--log-dir", str(self.log_dir)])
+        self.assertEqual(code, 0)
+        self.assertIn("Title: Receipts", buf.getvalue())
+        self.assertIn("Ext: Images", buf.getvalue())
+
+        missing_rules = self.root / "missing_rules.json"
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            err_code = sweep.main([
+                "--target", str(self.target),
+                "--rules", str(missing_rules),
+                "--log-dir", str(self.log_dir),
+            ])
+        self.assertEqual(err_code, 1)
+        self.assertIn("Error loading rules from", err_buf.getvalue())
+
     def test_rename_only_multi_folder_dry_run_apply_and_undo(self) -> None:
         folder_a = self.root / "BatchA"
         folder_b = self.root / "BatchB"
@@ -1441,7 +1494,10 @@ class TestSweepV1(unittest.TestCase):
         ])
         self.assertEqual(code_rename, 0)
 
-        logs = sorted(self.log_dir.glob("*.json"))
+        logs = sorted(
+            self.log_dir.glob("*.json"),
+            key=lambda p: json.loads(p.read_text(encoding="utf-8"))["created_at"],
+        )
         self.assertEqual(len(logs), 2)
         sort_payload = json.loads(logs[0].read_text(encoding="utf-8"))
         rename_payload = json.loads(logs[1].read_text(encoding="utf-8"))
@@ -1630,17 +1686,18 @@ class TestSweepV1(unittest.TestCase):
         self.assertIn("has already been undone.", reselect_buf.getvalue())
 
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
-        sweep_src = (REPO_ROOT / "sweep.py").read_text(encoding="utf-8")
-        clustering_src = (REPO_ROOT / "clustering.py").read_text(encoding="utf-8")
+        init_src = (PACKAGE_DIR / "__init__.py").read_text(encoding="utf-8")
+        sweep_src = (PACKAGE_DIR / "sweep.py").read_text(encoding="utf-8")
+        clustering_src = (PACKAGE_DIR / "clustering.py").read_text(encoding="utf-8")
         rules_src = DEFAULT_RULES_PATH.read_text(encoding="utf-8")
         readme_src = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         pyproject_src = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         tests_src = Path(__file__).read_text(encoding="utf-8")
 
-        for source in (sweep_src, clustering_src):
+        for source in (init_src, sweep_src, clustering_src):
             for forbidden in ("unlink(", "rmdir(", "rmtree("):
                 self.assertNotIn(forbidden, source)
-        for content in (sweep_src, clustering_src, rules_src, readme_src, pyproject_src, tests_src):
+        for content in (init_src, sweep_src, clustering_src, rules_src, readme_src, pyproject_src, tests_src):
             self.assertNotIn("\u2014", content)
             self.assertNotIn("\u2192", content)
 

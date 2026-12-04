@@ -8,6 +8,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib.metadata
+import importlib.resources
 import io
 import json
 import os
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import uuid
 
-from clustering import (
+from .clustering import (
     CandidateCluster,
     FOLDER_PROJECT_MARKERS,
     PROJECT_MARKER_EXTS,
@@ -62,7 +63,57 @@ _kernel32.CreateFileW.restype = wintypes.HANDLE
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-FALLBACK_VERSION = "3.0.0"
+FALLBACK_VERSION = "3.0.1"
+
+DEFAULT_RULES_DATA: dict[str, list[dict[str, object]]] = {
+    "title_rules": [
+        {"bucket": "Receipts", "keywords": ["receipt", "invoice"]},
+        {"bucket": "Presentations", "keywords": ["slide", "slides", "presentation", "deck"]},
+        {"bucket": "Transcripts", "keywords": ["transcription", "transcript"]},
+        {"bucket": "Diagrams", "keywords": ["dfd", "flowchart", "architecture", "schematic"]},
+        {"bucket": "Projects", "keywords": ["cabanca", "vccn", "nocopo"]},
+    ],
+    "rules": [
+        {
+            "category": "Documents",
+            "extensions": [
+                ".pdf", ".doc", ".docx", ".txt", ".rtf", ".odt", ".xls", ".xlsx",
+                ".csv", ".ppt", ".pptx", ".ods", ".odp", ".md", ".epub", ".html",
+                ".htm", ".drawio", ".thmx",
+            ],
+        },
+        {
+            "category": "Images",
+            "extensions": [
+                ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".webp",
+                ".svg", ".ico", ".tif", ".tiff", ".heic", ".raw",
+            ],
+        },
+        {
+            "category": "Video",
+            "extensions": [
+                ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
+                ".m4v", ".mpeg", ".mpg", ".srt",
+            ],
+        },
+        {
+            "category": "Audio",
+            "extensions": [".mp3", ".wav", ".flac", ".aac", ".ogg", ".wma", ".m4a", ".opus"],
+        },
+        {
+            "category": "Archives",
+            "extensions": [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"],
+        },
+        {
+            "category": "Installers",
+            "extensions": [".exe", ".msi", ".msix", ".msixbundle", ".appx", ".apk", ".apkm", ".whl"],
+        },
+        {
+            "category": "Other",
+            "extensions": ["*"],
+        },
+    ],
+}
 
 
 def get_version() -> str:
@@ -203,9 +254,8 @@ def _collision_key(path: Path) -> str:
     return os.path.normcase(str(path)).casefold()
 
 
-def load_rules(rules_path: Path) -> RuleSet:
-    """Load ordered title and extension rules from a JSON file."""
-    data = json.loads(rules_path.read_text(encoding="utf-8"))
+def _parse_rules_data(data: dict) -> RuleSet:
+    """Validate and compile ordered title and extension rules from a parsed mapping."""
     raw_ext = data.get("rules")
     if not isinstance(raw_ext, list):
         raise ValueError("rules.json must contain a 'rules' list.")
@@ -234,6 +284,24 @@ def load_rules(rules_path: Path) -> RuleSet:
         ]
         ext_rules.append((category, exts))
     return RuleSet(title_rules=title_rules, ext_rules=ext_rules)
+
+
+def load_default_rules() -> RuleSet:
+    """Load bundled rules.json via importlib.resources, falling back to embedded defaults."""
+    try:
+        resource = importlib.resources.files("filesweep").joinpath("rules.json")
+        data = json.loads(resource.read_text(encoding="utf-8"))
+        return _parse_rules_data(data)
+    except (FileNotFoundError, ModuleNotFoundError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return _parse_rules_data(DEFAULT_RULES_DATA)
+
+
+def load_rules(rules_path: Path | None = None) -> RuleSet:
+    """Load ordered title and extension rules from rules_path or bundled defaults."""
+    if rules_path is None:
+        return load_default_rules()
+    data = json.loads(rules_path.read_text(encoding="utf-8"))
+    return _parse_rules_data(data)
 
 
 def match_title_rule(path: Path, rules: RuleSet | list[tuple[str, list[str]]]) -> tuple[str | None, str]:
@@ -1592,7 +1660,7 @@ def _interactive_batch_rename(
 
 def run_interactive(
     targets: list[Path],
-    rules_path: Path,
+    rules_path: Path | None,
     log_dir: Path,
     allow_temp_sandbox: bool = False,
     kebab_case: bool = False,
@@ -1601,6 +1669,7 @@ def run_interactive(
     current_targets = list(targets)
     allow_temp = allow_temp_sandbox
     kebab_enabled = bool(kebab_case)
+    effective_rules_path = rules_path if rules_path is not None else default_rules_path()
     while True:
         try:
             rules = load_rules(rules_path)
@@ -1625,7 +1694,7 @@ def run_interactive(
 
         if choice == "1":
             _interactive_guided_sort(
-                items, notices, discovered, current_targets, rules_path, log_dir, kebab_enabled
+                items, notices, discovered, current_targets, effective_rules_path, log_dir, kebab_enabled
             )
         elif choice == "2":
             current_targets, allow_temp = _interactive_change_target(current_targets, allow_temp)
@@ -1635,7 +1704,7 @@ def run_interactive(
         elif choice == "4":
             _interactive_undo(log_dir)
         elif choice == "5":
-            _interactive_batch_rename(current_targets, allow_temp, rules_path, log_dir)
+            _interactive_batch_rename(current_targets, allow_temp, effective_rules_path, log_dir)
         elif choice == "6":
             print("Goodbye.")
             return 0
@@ -1649,7 +1718,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {get_version()}")
     parser.add_argument("--apply", action="store_true", help="Execute planned moves (default is dry-run).")
     parser.add_argument("--target", action="append", dest="targets", help="Target folder to scan (repeatable).")
-    parser.add_argument("--rules", type=Path, default=default_rules_path(), help="Path to rules.json.")
+    parser.add_argument(
+        "--rules",
+        type=Path,
+        default=None,
+        help="Path to rules.json (defaults to bundled rules.json).",
+    )
     parser.add_argument("--log-dir", type=Path, default=None, help="Override directory for undo logs.")
     parser.add_argument(
         "--kebab",
@@ -1693,7 +1767,7 @@ def main(argv: list[str] | None = None) -> int:
 
     raw_argv = sys.argv[1:] if argv is None else argv
     if _is_interactive_session(raw_argv):
-        return run_interactive(default_targets(), default_rules_path(), default_log_dir())
+        return run_interactive(default_targets(), None, default_log_dir())
 
     args = build_parser().parse_args(raw_argv)
     log_dir = args.log_dir if getattr(args, "log_dir", None) else default_log_dir()
@@ -1765,7 +1839,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     apply_mode = "Batch rename" if (args.rename_only or args.rename_folders) else "Sort"
-    run_id, summary = apply_plan(items, targets, args.rules, log_dir, mode=apply_mode)
+    effective_rules_path = args.rules if args.rules is not None else default_rules_path()
+    run_id, summary = apply_plan(items, targets, effective_rules_path, log_dir, mode=apply_mode)
     print("")
     if run_id is None:
         print(f"Apply complete: 0 moved, {summary['skipped']} skipped, 0 failed.")

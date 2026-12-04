@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "filesweep-cli"
-version = "3.0.0"
+version = "3.0.1"
 description = "Safe, reversible Windows command-line file organiser."
 readme = "README.md"
 license = "MIT"
@@ -29,8 +29,14 @@ Repository = "https://github.com/Joshemmy/sweep-cli"
 Issues = "https://github.com/Joshemmy/sweep-cli/issues"
 
 [project.scripts]
-sweep = "sweep:main"
+sweep = "filesweep.sweep:main"
 
 [tool.setuptools]
-py-modules = ["sweep", "clustering"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["filesweep*"]
+
+[tool.setuptools.package-data]
+filesweep = ["rules.json"]
 

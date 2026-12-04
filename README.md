@@ -32,11 +32,11 @@ To upgrade an existing installation:
 pip install --upgrade filesweep-cli
 ```
 
-From a local clone, you can also run `python sweep.py` directly or install in editable mode with `pip install -e .` (which loads `rules.json` from the repository directory).
+From a local clone, you can also run `python -m filesweep.sweep` directly or install in editable mode with `pip install -e .` (which loads `filesweep/rules.json` from the package directory).
 
 ## Quick Start
 
-Run `sweep` from any folder (or `python sweep.py` from the repository root):
+Run `sweep` from any folder (or `python -m filesweep.sweep` from the repository root):
 
 ```powershell
 # Launch the interactive menu (when run with no arguments in a terminal)
@@ -71,7 +71,7 @@ sweep --version
 
 ### Interactive Mode
 
-Running `sweep` (or `python sweep.py`) with no arguments in an interactive terminal runs an immediate read-only scan and displays a compact dashboard (target folders, scan summary, top extensions, any smart file groups spotted, and the active naming mode, which defaults to `Original names (kebab-case: OFF)`), followed by a 6-option menu:
+Running `sweep` (or `python -m filesweep.sweep`) with no arguments in an interactive terminal runs an immediate read-only scan and displays a compact dashboard (target folders, scan summary, top extensions, any smart file groups spotted, and the active naming mode, which defaults to `Original names (kebab-case: OFF)`), followed by a 6-option menu:
 
 1. Guided sort (review groups, preview plan, then apply)
 2. Switch folder (`Downloads`, `Desktop`, `Documents`, all defaults, or a custom path)
@@ -92,7 +92,7 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 | `--rename-only` | Rename eligible loose files in place to lowercase kebab-case without moving into category folders | Off (sort into folders) |
 | `--rename-folders` | Opt-in: rename safe top-level subfolders (and eligible files inside them when combined with `--rename-only`) to lowercase kebab-case | Off (never rename folders) |
 | `--target <path>` | Target folder to scan (repeatable) | `Downloads`, `Desktop`, `Documents` |
-| `--rules <path>` | Path to `rules.json` | `rules.json` alongside `sweep.py` |
+| `--rules <path>` | Path to `rules.json` | Bundled `filesweep/rules.json` |
 | `--log-dir <path>` | Directory for write-ahead undo logs | `%USERPROFILE%\.sweep\logs` |
 | `undo` | Reverse the latest non-undone run | Latest active log |
 | `undo --run <id>` | Reverse a specific logged run ID | Latest active log |
@@ -123,7 +123,7 @@ Sweep evaluates eligible loose files in four ordered stages:
 
 ## Customising `rules.json`
 
-Edit [rules.json](rules.json) to adjust sorting without changing Python code:
+Edit [filesweep/rules.json](filesweep/rules.json) to adjust sorting without changing Python code:
 
 * `title_rules`: Ordered list of `{"bucket": "<FolderName>", "keywords": ["..."]}` entries evaluated first against filename stems (multi-word keywords match across spaces, hyphens, and underscores).
 * `rules`: Ordered list of `{"category": "<FolderName>", "extensions": [".ext", ...]}` entries evaluated when no title rule matches, ending with `"*"` as a catch-all.
@@ -142,10 +142,12 @@ python -m unittest discover -s tests -v
 filesweep-cli/
 ├── LICENSE
 ├── README.md
-├── clustering.py
+├── filesweep/
+│   ├── __init__.py
+│   ├── clustering.py
+│   ├── rules.json
+│   └── sweep.py
 ├── pyproject.toml
-├── rules.json
-├── sweep.py
 └── tests/
     └── test_sweep.py
 ```
