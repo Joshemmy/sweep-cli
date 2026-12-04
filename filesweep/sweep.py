@@ -710,41 +710,109 @@ def build_rename_plan(
     return items, notices
 
 
+def _format_table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> list[str]:
+    """Render an aligned plain-text table for the given headers and rows."""
+    widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    lines = [fmt.format(*headers), "  ".join("-" * w for w in widths)]
+    lines.extend(fmt.format(*row) for row in rows)
+    return lines
+
+
+def format_skipped_table(skipped_items: list[dict]) -> str:
+    """Format skipped items as a separate (Path, Reason) table."""
+    if not skipped_items:
+        return "SKIPPED ITEMS (0): None."
+    rows = [
+        (item["source"], str(item.get("reason") or "Skipped"))
+        for item in skipped_items
+    ]
+    lines = [f"SKIPPED ITEMS ({len(skipped_items)})"]
+    lines.extend(_format_table(("Path", "Reason"), rows))
+    return "\n".join(lines)
+
+
 def format_plan_report(
     items: list[dict],
     notices: list[str],
     dry_run: bool,
     empty_message: str = "No loose top-level files found.",
+    show_skipped: bool = False,
+    applied: bool = False,
+    skip_hint: str | None = "Run with --show-skipped to list every skipped path.",
 ) -> str:
-    """Format the planned moves table and per-category summary."""
-    lines = ["DRY-RUN PREVIEW (no disk changes made)" if dry_run else "SWEEP EXECUTION PLAN"]
+    """Format planned or applied changes separately from skipped items."""
+    if dry_run:
+        header = "DRY-RUN PREVIEW (no disk changes made)"
+        action_heading = "PLANNED CHANGES"
+        empty_action_msg = "Nothing to move or rename."
+        action_statuses = {"planned"}
+    elif applied:
+        header = "APPLY RESULTS"
+        action_heading = "APPLIED CHANGES"
+        empty_action_msg = "Nothing was moved or renamed."
+        action_statuses = {"committed"}
+    else:
+        header = "SWEEP EXECUTION PLAN"
+        action_heading = "PLANNED CHANGES"
+        empty_action_msg = "Nothing to move or rename."
+        action_statuses = {"planned"}
+
+    lines = [header]
     lines.extend(f"Notice: {n}" for n in notices)
     if not items:
         lines.append(empty_message)
-        return "\n".join(lines)
 
-    headers = ("Source", "Destination", "Rule", "Status")
-    rows, counts, skipped = [], {}, 0
-    for item in items:
-        if item["status"] == "planned":
-            bucket = item.get("category") or item["rule"]
-            counts[bucket] = counts.get(bucket, 0) + 1
-            status_text = "Planned"
-        else:
-            skipped += 1
-            status_text = f"Skipped: {item['reason']}"
-        rows.append((item["source"], item["destination"] or "-", item["rule"], status_text))
+    action_items = [item for item in items if item.get("status") in action_statuses]
+    skipped_items = [item for item in items if item.get("status") == "skipped"]
+    failed_items = [item for item in items if item.get("status") == "failed"]
 
-    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(4)]
-    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
-    lines.extend(["", fmt.format(*headers), "  ".join("-" * w for w in widths)])
-    lines.extend(fmt.format(*r) for r in rows)
+    counts: dict[str, int] = {}
+    action_rows: list[tuple[str, str, str]] = []
+    for item in action_items:
+        bucket = item.get("category") or item["rule"]
+        counts[bucket] = counts.get(bucket, 0) + 1
+        action_rows.append((item["source"], item["destination"] or "-", item["rule"]))
+
+    lines.append("")
+    if action_rows:
+        lines.append(f"{action_heading} ({len(action_rows)})")
+        lines.extend(_format_table(("Source", "Destination", "Rule"), action_rows))
+    else:
+        lines.append(f"{action_heading} (0): {empty_action_msg}")
+
+    lines.append("")
+    if skipped_items:
+        reason_counts: dict[str, int] = {}
+        for item in skipped_items:
+            reason = str(item.get("reason") or "Skipped")
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        lines.append(f"SKIPPED ({len(skipped_items)})")
+        for reason, cnt in sorted(reason_counts.items(), key=lambda pair: (-pair[1], pair[0].lower())):
+            lines.append(f"  {reason}: {cnt}")
+        if show_skipped:
+            lines.append("")
+            lines.append(format_skipped_table(skipped_items))
+        elif skip_hint:
+            lines.append(skip_hint)
+    else:
+        lines.append("SKIPPED (0): None.")
+
+    if failed_items:
+        lines.append("")
+        lines.append(f"FAILED ITEMS ({len(failed_items)})")
+        failed_rows = [(item["source"], str(item.get("reason") or "Failed")) for item in failed_items]
+        lines.extend(_format_table(("Path", "Reason"), failed_rows))
+
     lines.extend(["", "Summary by category:"])
     if counts:
         lines.extend(f"  {cat}: {cnt}" for cat, cnt in sorted(counts.items()))
     else:
-        lines.append("  No files scheduled to move.")
-    lines.append(f"  Skipped: {skipped}")
+        empty_summary = "No items moved or renamed." if applied else "No files scheduled to move."
+        lines.append(f"  {empty_summary}")
+    lines.append(f"  Skipped: {len(skipped_items)}")
+    if failed_items:
+        lines.append(f"  Failed: {len(failed_items)}")
     return "\n".join(lines)
 
 
@@ -866,6 +934,39 @@ def apply_plan(
     log_payload["summary"] = _build_wal_summary(resolved_mode, entries, pre_skipped=pre_skipped)
     write_json_atomic(log_path, log_payload)
     return run_id, summary
+
+
+def _reconcile_apply_items(items: list[dict], log_dir: Path, run_id: str | None) -> list[dict]:
+    """Merge pre-skipped plan items with final WAL entry outcomes for post-apply reporting."""
+    if run_id is None:
+        return [dict(item) for item in items]
+    log_path = log_dir / f"{run_id}.json"
+    try:
+        payload = json.loads(log_path.read_text(encoding="utf-8"))
+        entries = payload.get("entries", [])
+    except (OSError, json.JSONDecodeError):
+        entries = []
+
+    by_index = {
+        entry["index"]: entry
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("index"), int)
+    }
+    reconciled: list[dict] = []
+    planned_idx = 0
+    for item in items:
+        if item.get("status") != "planned":
+            reconciled.append(dict(item))
+            continue
+        entry = by_index.get(planned_idx)
+        planned_idx += 1
+        merged = dict(item)
+        if entry is not None:
+            merged["destination"] = entry.get("destination", merged.get("destination", ""))
+            merged["status"] = entry.get("status", merged["status"])
+            merged["reason"] = entry.get("reason", merged.get("reason", ""))
+        reconciled.append(merged)
+    return reconciled
 
 
 def _select_log_file(log_dir: Path, run_id: str | None) -> Path:
@@ -1467,6 +1568,52 @@ def _interactive_select_clusters(
     return selected
 
 
+def _interactive_confirm_apply(
+    items: list[dict],
+    action_noun: str,
+    empty_planned_msg: str,
+    cancel_msg: str,
+) -> bool:
+    """Confirm interactive apply, allowing the user to type 's' to inspect skipped paths."""
+    planned_count = sum(1 for item in items if item.get("status") == "planned")
+    skipped_items = [item for item in items if item.get("status") == "skipped"]
+
+    if planned_count == 0:
+        print(empty_planned_msg)
+        if skipped_items:
+            try:
+                view_choice = input("Type 's' to view skipped items, or press Enter to return: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("")
+                return False
+            if view_choice in {"s", "show"}:
+                print("")
+                print(format_skipped_table(skipped_items))
+        return False
+
+    shown_skipped = False
+    while True:
+        prompt = (
+            f"Apply these {action_noun} now? (y/n, or 's' to show skipped): "
+            if skipped_items and not shown_skipped
+            else f"Apply these {action_noun} now? (y/n): "
+        )
+        try:
+            confirm = input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(f"\n{cancel_msg}")
+            return False
+        if confirm in {"s", "show"}:
+            print("")
+            print(format_skipped_table(skipped_items))
+            shown_skipped = True
+            continue
+        if confirm in {"y", "yes"}:
+            return True
+        print(cancel_msg)
+        return False
+
+
 def _interactive_guided_sort(
     items: list[dict],
     notices: list[str],
@@ -1484,26 +1631,31 @@ def _interactive_guided_sort(
         apply_clusters_to_plan(items, selected_clusters, resolve_collision, kebab_case=kebab_case)
 
     print("")
-    print(format_plan_report(items, notices, dry_run=True))
+    print(
+        format_plan_report(
+            items,
+            notices,
+            dry_run=True,
+            skip_hint="Type 's' at the prompt to list every skipped path.",
+        )
+    )
 
-    planned_count = sum(1 for item in items if item["status"] == "planned")
-    if planned_count == 0:
-        print("No files scheduled to move.")
-        return
-
-    try:
-        confirm = input("Apply these moves now? (y/n): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("\nMove cancelled.")
-        return
-    if confirm not in {"y", "yes"}:
-        print("Move cancelled.")
+    if not _interactive_confirm_apply(
+        items,
+        action_noun="moves",
+        empty_planned_msg="No files scheduled to move.",
+        cancel_msg="Move cancelled.",
+    ):
         return
 
     run_id, summary = apply_plan(items, targets, rules_path, log_dir, mode="Guided sort")
     if run_id is None:
         print("No files moved.")
         return
+    result_items = _reconcile_apply_items(items, log_dir, run_id)
+    print("")
+    print(format_plan_report(result_items, [], dry_run=False, applied=True, skip_hint=None))
+    print("")
     print(
         f"Apply complete (run {run_id}): {summary['committed']} committed, "
         f"{summary['skipped']} skipped, {summary['failed']} failed."
@@ -1631,26 +1783,41 @@ def _interactive_batch_rename(
         allow_temp_sandbox=batch_allow_temp,
     )
     print("")
-    print(format_plan_report(items, notices, dry_run=True, empty_message="No eligible files or folders found."))
+    print(
+        format_plan_report(
+            items,
+            notices,
+            dry_run=True,
+            empty_message="No eligible files or folders found.",
+            skip_hint="Type 's' at the prompt to list every skipped path.",
+        )
+    )
 
-    planned_count = sum(1 for item in items if item["status"] == "planned")
-    if planned_count == 0:
-        print("No items scheduled to rename.")
-        return
-
-    try:
-        confirm = input("Apply these renames now? (y/n): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print("\nRename cancelled.")
-        return
-    if confirm not in {"y", "yes"}:
-        print("Rename cancelled.")
+    if not _interactive_confirm_apply(
+        items,
+        action_noun="renames",
+        empty_planned_msg="No items scheduled to rename.",
+        cancel_msg="Rename cancelled.",
+    ):
         return
 
     run_id, summary = apply_plan(items, selected_targets, rules_path, log_dir, mode="Batch rename")
     if run_id is None:
         print("No items renamed.")
         return
+    result_items = _reconcile_apply_items(items, log_dir, run_id)
+    print("")
+    print(
+        format_plan_report(
+            result_items,
+            [],
+            dry_run=False,
+            empty_message="No eligible files or folders found.",
+            applied=True,
+            skip_hint=None,
+        )
+    )
+    print("")
     print(
         f"Apply complete (run {run_id}): {summary['committed']} committed, "
         f"{summary['skipped']} skipped, {summary['failed']} failed."
@@ -1740,6 +1907,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Opt-in: rename safe top-level subfolders (and files inside them when paired with --rename-only).",
     )
+    parser.add_argument(
+        "--show-skipped",
+        action="store_true",
+        help="Print a separate SKIPPED ITEMS table listing every skipped path and reason.",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
     undo_parser = subparsers.add_parser("undo", help="Reverse a previously applied run.")
@@ -1819,10 +1991,8 @@ def main(argv: list[str] | None = None) -> int:
             rename_folders=bool(args.rename_folders),
             allow_temp_sandbox=explicit_targets,
         )
-        print(format_plan_report(
-            items, notices, dry_run=not args.apply,
-            empty_message="No eligible files or folders found.",
-        ))
+        empty_message = "No eligible files or folders found."
+        apply_mode = "Batch rename"
     else:
         try:
             rules = load_rules(args.rules)
@@ -1833,14 +2003,34 @@ def main(argv: list[str] | None = None) -> int:
         items, notices = build_plan(
             targets, rules, allow_temp_sandbox=explicit_targets, kebab_case=args.kebab
         )
-        print(format_plan_report(items, notices, dry_run=not args.apply))
+        empty_message = "No loose top-level files found."
+        apply_mode = "Sort"
 
     if not args.apply:
+        print(
+            format_plan_report(
+                items,
+                notices,
+                dry_run=True,
+                empty_message=empty_message,
+                show_skipped=args.show_skipped,
+            )
+        )
         return 0
 
-    apply_mode = "Batch rename" if (args.rename_only or args.rename_folders) else "Sort"
     effective_rules_path = args.rules if args.rules is not None else default_rules_path()
     run_id, summary = apply_plan(items, targets, effective_rules_path, log_dir, mode=apply_mode)
+    result_items = _reconcile_apply_items(items, log_dir, run_id)
+    print(
+        format_plan_report(
+            result_items,
+            notices,
+            dry_run=False,
+            empty_message=empty_message,
+            show_skipped=args.show_skipped,
+            applied=True,
+        )
+    )
     print("")
     if run_id is None:
         print(f"Apply complete: 0 moved, {summary['skipped']} skipped, 0 failed.")

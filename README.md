@@ -44,6 +44,7 @@ sweep
 
 # Preview planned moves without modifying disk (dry-run)
 sweep --target "%USERPROFILE%\Downloads"
+sweep --target "%USERPROFILE%\Downloads" --show-skipped
 
 # Apply planned moves across default targets (Downloads, Desktop, Documents)
 sweep --apply
@@ -80,7 +81,9 @@ Running `sweep` (or `python -m filesweep.sweep`) with no arguments in an interac
 5. Batch rename files or folders (kebab-case) (pick one or more folders, choose files only, subfolders only, or folders and files inside them, preview plan, then confirm)
 6. Exit
 
-Redirected or piped output (`sweep > plan.txt`) automatically bypasses interactive mode and prints the read-only dry-run table.
+Redirected or piped output (`sweep > plan.txt`) automatically bypasses interactive mode and prints the read-only dry-run preview.
+
+Dry-run and apply reports separate actionable items (`PLANNED CHANGES` or `APPLIED CHANGES`) from a grouped `SKIPPED` reason summary, keeping category totals at the bottom. Pass `--show-skipped` on the CLI, or type `s` at the interactive apply confirmation prompt, to inspect a separate `SKIPPED ITEMS` table listing every skipped path and reason.
 
 ### CLI Options
 
@@ -88,6 +91,7 @@ Redirected or piped output (`sweep > plan.txt`) automatically bypasses interacti
 |---|---|---|
 | `--version` | Show the Sweep version and exit | - |
 | `--apply` | Execute planned moves or renames | Dry-run only |
+| `--show-skipped` | Print a separate `SKIPPED ITEMS` table listing every skipped path and reason | Off (grouped summary only) |
 | `--kebab` | Normalise destination filenames and auto-created category/cluster folders to lowercase kebab-case when sorting | Off (preserve original names and Title Case folders) |
 | `--rename-only` | Rename eligible loose files in place to lowercase kebab-case without moving into category folders | Off (sort into folders) |
 | `--rename-folders` | Opt-in: rename safe top-level subfolders (and eligible files inside them when combined with `--rename-only`) to lowercase kebab-case | Off (never rename folders) |

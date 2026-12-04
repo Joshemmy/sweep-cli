@@ -64,8 +64,12 @@ class TestSweepV1(unittest.TestCase):
         output = buf.getvalue()
         self.assertEqual(exit_code, 0)
         self.assertIn("DRY-RUN PREVIEW", output)
+        self.assertIn("PLANNED CHANGES (2)", output)
         self.assertIn("Source", output)
         self.assertIn("Destination", output)
+        self.assertIn("Rule", output)
+        self.assertNotIn("Status", output)
+        self.assertIn("SKIPPED (0): None.", output)
         self.assertIn("Documents: 1", output)
         self.assertIn("Images: 1", output)
         self.assertTrue(doc.exists())
@@ -250,7 +254,7 @@ class TestSweepV1(unittest.TestCase):
             recorded_statuses_before_move.append([e["status"] for e in payload["entries"]])
             return real_move(src, dst)
 
-        with mock.patch("sweep.shutil.move", side_effect=spy_move):
+        with mock.patch("filesweep.sweep.shutil.move", side_effect=spy_move):
             apply_code = sweep.main([
                 "--apply",
                 "--target", str(self.target),
@@ -296,7 +300,7 @@ class TestSweepV1(unittest.TestCase):
                 raise SimulatedCrash("Power loss simulation")
             return result
 
-        with mock.patch("sweep.shutil.move", side_effect=crashing_move):
+        with mock.patch("filesweep.sweep.shutil.move", side_effect=crashing_move):
             with self.assertRaises(SimulatedCrash):
                 sweep.apply_plan(items, [self.target], DEFAULT_RULES_PATH, self.log_dir)
 
@@ -1422,7 +1426,7 @@ class TestSweepV1(unittest.TestCase):
         items, _ = sweep.build_rename_plan(
             [perm_dir], rename_files=True, rename_folders=True, allow_temp_sandbox=True
         )
-        with mock.patch("sweep.shutil.move", side_effect=PermissionError("Access denied")):
+        with mock.patch("filesweep.sweep.shutil.move", side_effect=PermissionError("Access denied")):
             perm_run_id, perm_summary = sweep.apply_plan(items, [perm_dir], DEFAULT_RULES_PATH, self.log_dir)
         self.assertIsNotNone(perm_run_id)
         self.assertEqual(perm_summary["failed"], 0)
@@ -1684,6 +1688,188 @@ class TestSweepV1(unittest.TestCase):
             sweep._interactive_undo(self.log_dir)
         self.assertIn("[Undone]", reselect_buf.getvalue())
         self.assertIn("has already been undone.", reselect_buf.getvalue())
+
+    def test_dry_run_separates_planned_from_grouped_skipped_summary(self) -> None:
+        _make_old(self.target / "report.pdf", content=b"pdf")
+        _make_old(self.target / "photo.png", content=b"png")
+        _make_old(self.target / "App.lnk", content=b"lnk")
+        _make_old(self.target / "desktop.ini", content=b"ini")
+        fresh = self.target / "fresh.pdf"
+        fresh.write_bytes(b"fresh")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = sweep.main([
+                "--target", str(self.target),
+                "--rules", str(DEFAULT_RULES_PATH),
+                "--log-dir", str(self.log_dir),
+            ])
+
+        out = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("PLANNED CHANGES (2)", out)
+        self.assertIn("report.pdf", out)
+        self.assertIn("photo.png", out)
+        self.assertNotIn("Status", out)
+        self.assertIn("SKIPPED (3)", out)
+        self.assertIn("Excluded file type (.lnk): 1", out)
+        self.assertIn("Excluded file type (.ini): 1", out)
+        self.assertIn("Modified within last 24 hours: 1", out)
+        self.assertNotIn("App.lnk", out)
+        self.assertNotIn("desktop.ini", out)
+        self.assertNotIn("fresh.pdf", out)
+        self.assertIn("Run with --show-skipped to list every skipped path.", out)
+        self.assertIn("Summary by category:", out)
+        self.assertIn("Documents: 1", out)
+        self.assertIn("Images: 1", out)
+        self.assertIn("Skipped: 3", out)
+
+        # When zero items are planned, show explicit empty message alongside grouped skip counts.
+        kebab_dir = self.root / "OnlySkipped"
+        _make_old(kebab_dir / "already-kebab.txt", content=b"k")
+        recent_kebab = kebab_dir / "Fresh File.txt"
+        recent_kebab.parent.mkdir(parents=True, exist_ok=True)
+        recent_kebab.write_bytes(b"f")
+
+        zero_buf = io.StringIO()
+        with contextlib.redirect_stdout(zero_buf):
+            zero_code = sweep.main([
+                "--rename-only",
+                "--target", str(kebab_dir),
+                "--log-dir", str(self.log_dir),
+            ])
+        zero_out = zero_buf.getvalue()
+        self.assertEqual(zero_code, 0)
+        self.assertIn("PLANNED CHANGES (0): Nothing to move or rename.", zero_out)
+        self.assertIn("SKIPPED (2)", zero_out)
+        self.assertIn("Already in kebab-case: 1", zero_out)
+        self.assertIn("Modified within last 24 hours: 1", zero_out)
+        self.assertNotIn("already-kebab.txt", zero_out)
+        self.assertNotIn("Fresh File.txt", zero_out)
+
+    def test_show_skipped_flag_and_apply_results_separation(self) -> None:
+        _make_old(self.target / "report.pdf", content=b"pdf")
+        _make_old(self.target / "App.lnk", content=b"lnk")
+        fresh = self.target / "fresh.pdf"
+        fresh.write_bytes(b"fresh")
+
+        dry_buf = io.StringIO()
+        with contextlib.redirect_stdout(dry_buf):
+            dry_code = sweep.main([
+                "--show-skipped",
+                "--target", str(self.target),
+                "--rules", str(DEFAULT_RULES_PATH),
+                "--log-dir", str(self.log_dir),
+            ])
+        dry_out = dry_buf.getvalue()
+        self.assertEqual(dry_code, 0)
+        self.assertIn("PLANNED CHANGES (1)", dry_out)
+        self.assertIn("SKIPPED (2)", dry_out)
+        self.assertIn("SKIPPED ITEMS (2)", dry_out)
+        self.assertIn("Path", dry_out)
+        self.assertIn("Reason", dry_out)
+        self.assertIn("App.lnk", dry_out)
+        self.assertIn("fresh.pdf", dry_out)
+        self.assertNotIn("Run with --show-skipped to list every skipped path.", dry_out)
+
+        # Default --apply separates APPLIED CHANGES from SKIPPED summary without skipped paths.
+        apply_buf = io.StringIO()
+        with contextlib.redirect_stdout(apply_buf):
+            apply_code = sweep.main([
+                "--apply",
+                "--target", str(self.target),
+                "--rules", str(DEFAULT_RULES_PATH),
+                "--log-dir", str(self.log_dir),
+            ])
+        apply_out = apply_buf.getvalue()
+        self.assertEqual(apply_code, 0)
+        self.assertIn("APPLY RESULTS", apply_out)
+        self.assertIn("APPLIED CHANGES (1)", apply_out)
+        self.assertIn("report.pdf", apply_out)
+        self.assertIn("SKIPPED (2)", apply_out)
+        self.assertNotIn("App.lnk", apply_out)
+        self.assertNotIn("fresh.pdf", apply_out)
+        self.assertIn("Run with --show-skipped to list every skipped path.", apply_out)
+        self.assertIn("Summary by category:", apply_out)
+        self.assertIn("Documents: 1", apply_out)
+        self.assertIn("Skipped: 2", apply_out)
+
+        # --apply --show-skipped also prints the separate SKIPPED ITEMS table after apply.
+        apply_dir = self.root / "ApplyShowSkipped"
+        _make_old(apply_dir / "Messy Name.txt", content=b"m")
+        _make_old(apply_dir / "clean-name.txt", content=b"c")
+        apply_show_buf = io.StringIO()
+        with contextlib.redirect_stdout(apply_show_buf):
+            apply_show_code = sweep.main([
+                "--rename-only", "--apply", "--show-skipped",
+                "--target", str(apply_dir),
+                "--log-dir", str(self.log_dir),
+            ])
+        apply_show_out = apply_show_buf.getvalue()
+        self.assertEqual(apply_show_code, 0)
+        self.assertIn("APPLIED CHANGES (1)", apply_show_out)
+        self.assertIn("clean-name.txt", apply_show_out)
+        self.assertIn("SKIPPED ITEMS (1)", apply_show_out)
+        self.assertIn("Already in kebab-case", apply_show_out)
+        self.assertNotIn("Run with --show-skipped to list every skipped path.", apply_show_out)
+
+    def test_interactive_preview_show_skipped_before_confirm(self) -> None:
+        doc = _make_old(self.target / "Notes Draft.txt", content=b"doc")
+        _make_old(self.target / "Shortcut.lnk", content=b"lnk")
+        _make_old(self.target / "clean-item.txt", content=b"clean")
+
+        # Guided sort: enter '1', inspect skipped paths with 's', cancel with 'n', then exit '6'.
+        guided_out = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["1", "s", "n", "6"])),
+            contextlib.redirect_stdout(guided_out),
+        ):
+            code_guided = sweep.run_interactive(
+                [self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True
+            )
+        guided_text = guided_out.getvalue()
+        self.assertEqual(code_guided, 0)
+        self.assertIn("PLANNED CHANGES (2)", guided_text)
+        self.assertIn("SKIPPED (1)", guided_text)
+        self.assertIn("SKIPPED ITEMS (1)", guided_text)
+        self.assertIn("Shortcut.lnk", guided_text)
+        self.assertIn("Move cancelled.", guided_text)
+        self.assertTrue(doc.exists())
+
+        # Batch rename: option '5', current target '1', files only 'a', inspect skipped 's', confirm 'y', exit '6'.
+        batch_out = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["5", "1", "a", "s", "y", "6"])),
+            contextlib.redirect_stdout(batch_out),
+        ):
+            code_batch = sweep.run_interactive(
+                [self.target], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True
+            )
+        batch_text = batch_out.getvalue()
+        self.assertEqual(code_batch, 0)
+        self.assertIn("PLANNED CHANGES (1)", batch_text)
+        self.assertIn("SKIPPED (2)", batch_text)
+        self.assertIn("SKIPPED ITEMS (2)", batch_text)
+        self.assertIn("clean-item.txt", batch_text)
+        self.assertIn("Already in kebab-case", batch_text)
+        self.assertIn("APPLIED CHANGES (1)", batch_text)
+        self.assertTrue((self.target / "notes-draft.txt").exists())
+
+        # Guided sort with 0 planned files and 1 skipped file allows viewing skipped items via 's'.
+        only_skip_dir = self.root / "InteractiveOnlySkipped"
+        _make_old(only_skip_dir / "only.lnk", content=b"lnk")
+        only_skip_out = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=iter(["1", "s", "6"])),
+            contextlib.redirect_stdout(only_skip_out),
+        ):
+            code_only_skip = sweep.run_interactive(
+                [only_skip_dir], DEFAULT_RULES_PATH, self.log_dir, allow_temp_sandbox=True
+            )
+        self.assertEqual(code_only_skip, 0)
+        self.assertIn("PLANNED CHANGES (0): Nothing to move or rename.", only_skip_out.getvalue())
+        self.assertIn("SKIPPED ITEMS (1)", only_skip_out.getvalue())
+        self.assertIn("only.lnk", only_skip_out.getvalue())
 
     def test_hard_constraints_no_deletion_apis_or_em_dashes(self) -> None:
         init_src = (PACKAGE_DIR / "__init__.py").read_text(encoding="utf-8")
