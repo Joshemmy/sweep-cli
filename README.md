@@ -16,9 +16,11 @@ Sweep tidies loose top-level files in your user folders without deleting or over
 ## Requirements
 
 * Windows 10 or Windows 11
-* Python 3.11 or newer (zero third-party runtime dependencies)
+* Python 3.11 or newer (only required for `pip` or source runs; the standalone `sweep.exe` needs no Python installation)
 
 ## Installation
+
+### Option A: With Python 3.11+ (`pip`)
 
 Install the `sweep` command globally from PyPI:
 
@@ -33,6 +35,20 @@ pip install --upgrade filesweep-cli
 ```
 
 From a local clone, you can also run `python -m filesweep.sweep` directly or install in editable mode with `pip install -e .` (which loads `filesweep/rules.json` from the package directory).
+
+### Option B: No Python Required (Standalone Windows EXE)
+
+Download `sweep.exe` directly from the [GitHub Releases page](https://github.com/Joshemmy/sweep-cli/releases/latest), then double-click `sweep.exe` to launch the interactive menu or run it from PowerShell:
+
+```powershell
+# Launch interactive mode
+.\sweep.exe
+
+# Preview planned moves without modifying disk (dry-run)
+.\sweep.exe --target "%USERPROFILE%\Downloads"
+```
+
+> **SmartScreen notice:** Because `sweep.exe` is currently unsigned, Windows Defender SmartScreen may display a warning prompt on first launch. Click **More info**, then click **Run anyway** to proceed.
 
 ## Quick Start
 
