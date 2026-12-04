@@ -63,7 +63,7 @@ _kernel32.CreateFileW.restype = wintypes.HANDLE
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-FALLBACK_VERSION = "3.0.1"
+FALLBACK_VERSION = "3.0.2"
 
 DEFAULT_RULES_DATA: dict[str, list[dict[str, object]]] = {
     "title_rules": [
